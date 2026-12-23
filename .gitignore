@@ -1,0 +1,14 @@
+# Build outputs
+build/
+*.asi
+*.dll
+*.exe
+*.o
+*.obj
+*.pdb
+
+# Runtime / user data
+stations/
+local_radio.log
+state.ini
+loudness_cache.tsv

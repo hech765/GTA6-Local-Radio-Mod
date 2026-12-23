@@ -1,0 +1,107 @@
+#pragma once
+
+#include "audio_decoder.hpp"
+#include "common.hpp"
+#include "engine_hooks.hpp"
+#include "input.hpp"
+#include "ring_buffer.hpp"
+#include "tags.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace lr {
+
+struct GlobalConfig {
+    std::filesystem::path stations_dir;
+    bool shuffle = true;
+    bool radio_clock = true;
+    bool remember_position = true;
+    bool normalize_lufs = true;
+    float target_lufs = -14.0f;
+    float master_volume = 1.0f;
+    ControlKeys keys;
+};
+
+struct TrackItem {
+    std::filesystem::path path;
+    TrackTags tags;
+    bool tags_loaded = false;
+    double duration_sec = 0.0;
+};
+
+struct StationData {
+    std::string id;
+    std::string name;
+    std::filesystem::path dir;
+    bool shuffle = true;
+    float volume = 1.0f;
+
+    std::vector<TrackItem> tracks;
+    std::vector<size_t> order;
+    size_t order_pos = 0;
+    double elapsed_sec = 0.0;
+    std::chrono::steady_clock::time_point last_clock_update{};
+    bool paused = false;
+};
+
+class StationManager {
+public:
+    explicit StationManager(const std::filesystem::path& base_dir);
+    ~StationManager();
+
+    // Load config, scan station folders, and build initial station list for engine::install_all.
+    std::vector<engine::StationInit> initialize();
+
+    // Start background control + decoder threads (after engine hooks are installed).
+    void start(uintptr_t game_image);
+
+    // Stop all threads and save state/loudness cache.
+    void stop();
+
+    StereoRingBuffer<>* ring() { return &ring_; }
+
+private:
+    void ensure_default_files();
+    void load_config();
+    void scan_station_tracks(StationData& st, bool preserve_current);
+    void rebuild_play_order(StationData& st, bool keep_current);
+    void ensure_track_tags(StationData& st, size_t track_idx);
+    void advance_radio_clock(StationData& st, std::chrono::steady_clock::time_point now);
+    void load_state();
+    void save_state();
+
+    void control_loop();
+    void decoder_loop();
+
+    void switch_to_station(int idx);
+    void handle_control_action(ControlAction act);
+    void publish_now_playing(int idx);
+
+    std::filesystem::path base_dir_;
+    GlobalConfig cfg_;
+    LoudnessCache loudness_;
+    StereoRingBuffer<> ring_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<StationData> stations_;
+
+    uintptr_t game_image_ = 0;
+    std::atomic<bool> running_{false};
+    int active_idx_ = -1;
+    uint64_t command_gen_ = 0; // incremented on skip / station switch / seek
+    bool need_seek_ = false;
+    double seek_target_sec_ = 0.0;
+
+    std::thread control_thread_;
+    std::thread decoder_thread_;
+};
+
+} // namespace lr
