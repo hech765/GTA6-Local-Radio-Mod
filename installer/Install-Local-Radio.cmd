@@ -1,291 +1,328 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal
 title GTA VI Local Multi-Station Radio - Installer
-
-set "REPO=hech765/GTA6-Local-Radio"
-set "ASI_NAME=local_radio.asi"
-set "SCRIPT_DIR=%~dp0"
-set "DRAG_TARGET=%~1"
-
-cls
-echo ============================================================
-echo   GTA VI Local Multi-Station Radio - Easy Installer
-echo   https://github.com/%REPO%
-echo ============================================================
-echo.
-
-:MAIN_MENU
-echo   [1] Install / Update Local Radio
-echo   [2] Open Stations Folder (add your music)
-echo   [3] Uninstall Local Radio (keeps your music safe)
-echo   [0] Exit
-echo.
-set "CHOICE="
-set /p "CHOICE=Choose an option [1]: "
-if "%CHOICE%"=="" set "CHOICE=1"
-if "%CHOICE%"=="1" goto DO_INSTALL
-if "%CHOICE%"=="2" goto DO_OPEN_STATIONS
-if "%CHOICE%"=="3" goto DO_UNINSTALL
-if "%CHOICE%"=="0" exit /b 0
-echo Invalid choice.
-echo.
-goto MAIN_MENU
-
-:: ------------------------------------------------------------
-:: Locate or pick the runner folder (VODKA / Larp / VIctory / etc.)
-:: ------------------------------------------------------------
-:PICK_RUNNER
-set "RUNNER_DIR="
-if not "%DRAG_TARGET%"=="" (
-    if exist "%DRAG_TARGET%\*" (
-        set "RUNNER_DIR=%DRAG_TARGET%"
-    ) else (
-        for %%F in ("%DRAG_TARGET%") do set "RUNNER_DIR=%%~dpF"
-    )
-    set "DRAG_TARGET="
-    goto VERIFY_RUNNER
-)
-
-echo Looking for your GTA VI runner folder (vodka.exe, larp.exe, etc.)...
-set "FOUND_COUNT=0"
-for %%D in (
-    "%SCRIPT_DIR%."
-    "%SCRIPT_DIR%.."
-    "C:\Games"
-    "D:\Games"
-    "E:\Games"
-    "%USERPROFILE%\Games"
-    "%USERPROFILE%\Desktop"
-    "%USERPROFILE%\Downloads"
-) do (
-    if exist "%%~fD" (
-        call :CHECK_DIR "%%~fD"
-        for /d %%S in ("%%~fD\*") do (
-            call :CHECK_DIR "%%~fS"
-        )
-    )
-)
-
-if %FOUND_COUNT% GTR 0 (
-    echo.
-    echo Found runner folder^(s^):
-    for /l %%I in (1,1,%FOUND_COUNT%) do (
-        echo   [%%I] !FOUND_%%I!
-    )
-    echo   [B] Browse for another folder...
-    echo.
-    set "PICK="
-    set /p "PICK=Select folder [1]: "
-    if "!PICK!"=="" set "PICK=1"
-    if /i "!PICK!"=="B" goto BROWSE_FOLDER
-    for /l %%I in (1,1,%FOUND_COUNT%) do (
-        if "!PICK!"=="%%I" (
-            set "RUNNER_DIR=!FOUND_%%I!"
-            goto VERIFY_RUNNER
-        )
-    )
-)
-
-:BROWSE_FOLDER
-echo.
-echo Please select your runner folder (the folder containing vodka.exe, larp.exe, etc.)...
-for /f "usebackq delims=" %%P in (`powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select your VODKA / Larp runner folder (contains vodka.exe or larp.exe)'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"`) do (
-    set "RUNNER_DIR=%%P"
-)
-if "%RUNNER_DIR%"=="" (
-    echo Cancelled.
-    goto :EOF
-)
-
-:VERIFY_RUNNER
-if "%RUNNER_DIR:~-1%"=="\" set "RUNNER_DIR=%RUNNER_DIR:~0,-1%"
-if not exist "%RUNNER_DIR%" (
-    echo ERROR: Folder does not exist: %RUNNER_DIR%
-    set "RUNNER_DIR="
-    goto :EOF
-)
-
-:: Warn if the user accidentally picked the game data folder instead of the runner folder
-if exist "%RUNNER_DIR%\game_scarlett_master.exe" (
-    if not exist "%RUNNER_DIR%\vodka.exe" if not exist "%RUNNER_DIR%\larp.exe" if not exist "%RUNNER_DIR%\victory.exe" (
-        echo.
-        echo WARNING: That looks like the GTA VI game data folder (game_scarlett_master.exe).
-        echo You should normally select the folder containing vodka.exe or larp.exe instead.
-        set "CONT="
-        set /p "CONT=Install here anyway? (y/N): "
-        if /i not "!CONT!"=="y" (
-            set "RUNNER_DIR="
-            goto :EOF
-        )
-    )
-)
-
-:: Detect plugins folder (VISE uses plugins\, standalone VODKA/Larp uses mods\)
-set "TARGET_DIR="
-if exist "%RUNNER_DIR%\plugins" (
-    set "TARGET_DIR=%RUNNER_DIR%\plugins"
-) else if exist "%RUNNER_DIR%\mods" (
-    set "TARGET_DIR=%RUNNER_DIR%\mods"
-) else if exist "%RUNNER_DIR%\vise-core.dll" (
-    set "TARGET_DIR=%RUNNER_DIR%\plugins"
-) else (
-    set "TARGET_DIR=%RUNNER_DIR%\mods"
-)
-goto :EOF
-
-:CHECK_DIR
-set "CAND=%~1"
-for %%E in (vodka.exe vodka-launcher.exe larp.exe larpslop.exe victory.exe vesper.exe foxhound.exe darner.exe oceandrive.exe) do (
-    if exist "%CAND%\%%E" (
-        :: Deduplicate
-        set "DUP=0"
-        for /l %%K in (1,1,!FOUND_COUNT!) do (
-            if /i "!FOUND_%%K!"=="%CAND%" set "DUP=1"
-        )
-        if "!DUP!"=="0" (
-            set /a FOUND_COUNT+=1
-            set "FOUND_!FOUND_COUNT!=%CAND%"
-        )
-        goto :EOF
-    )
-)
-goto :EOF
-
-:: ------------------------------------------------------------
-:: [1] Install / Update
-:: ------------------------------------------------------------
-:DO_INSTALL
-echo.
-call :PICK_RUNNER
-if "%RUNNER_DIR%"=="" (
-    echo.
-    pause
-    goto MAIN_MENU
-)
-
-echo.
-echo Target folder: %TARGET_DIR%
-if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
-
-:: Locate local_radio.asi next to installer, in build\, or download latest release from GitHub
-set "SRC_ASI="
-if exist "%SCRIPT_DIR%%ASI_NAME%" set "SRC_ASI=%SCRIPT_DIR%%ASI_NAME%"
-if "%SRC_ASI%"=="" if exist "%SCRIPT_DIR%build\%ASI_NAME%" set "SRC_ASI=%SCRIPT_DIR%build\%ASI_NAME%"
-if "%SRC_ASI%"=="" if exist "%SCRIPT_DIR%..\%ASI_NAME%" set "SRC_ASI=%SCRIPT_DIR%..\%ASI_NAME%"
-if "%SRC_ASI%"=="" if exist "%SCRIPT_DIR%..\build\%ASI_NAME%" set "SRC_ASI=%SCRIPT_DIR%..\build\%ASI_NAME%"
-
-set "TEMP_DL="
-if "%SRC_ASI%"=="" (
-    echo Downloading latest %ASI_NAME% from GitHub...
-    set "TEMP_DL=%TEMP%\local_radio_download.asi"
-    powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://github.com/%REPO%/releases/latest/download/%ASI_NAME%' -OutFile '%TEMP%\local_radio_download.asi' -UseBasicParsing"
-    if errorlevel 1 (
-        echo.
-        echo ERROR: Download failed. Check your internet connection or download the ZIP from:
-        echo   https://github.com/%REPO%/releases/latest
-        echo.
-        pause
-        goto MAIN_MENU
-    )
-    set "SRC_ASI=%TEMP_DL%"
-)
-
-:: Verify valid PE binary (starts with MZ)
-powershell -NoProfile -Command "$b = [System.IO.File]::ReadAllBytes('%SRC_ASI%'); if ($b.Length -lt 4096 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { exit 1 }"
-if errorlevel 1 (
-    echo ERROR: Downloaded/local %ASI_NAME% is not a valid Windows DLL.
-    if not "%TEMP_DL%"=="" del /q "%TEMP_DL%" 2>nul
-    pause
-    goto MAIN_MENU
-)
-
-copy /y "%SRC_ASI%" "%TARGET_DIR%\%ASI_NAME%" >nul
+set "LR_SCRIPT=%~f0"
+set "LR_DIR=%~dp0"
+set "LR_ARG=%~1"
+powershell -NoProfile -ExecutionPolicy Bypass -STA -Command "$c = Get-Content -LiteralPath $env:LR_SCRIPT -Raw; $m = '#__PS_' + 'START__'; $i = $c.IndexOf($m); if ($i -lt 0) { Write-Host 'Installer payload missing.' -ForegroundColor Red; Read-Host 'Press Enter to exit'; exit 1 }; & ([scriptblock]::Create($c.Substring($i + $m.Length))) $env:LR_DIR $env:LR_ARG"
 if errorlevel 1 (
     echo.
-    echo ERROR: Could not copy %ASI_NAME% to %TARGET_DIR%.
-    echo Make sure GTA VI is completely closed and try again.
-    if not "%TEMP_DL%"=="" del /q "%TEMP_DL%" 2>nul
     pause
-    goto MAIN_MENU
 )
-if not "%TEMP_DL%"=="" del /q "%TEMP_DL%" 2>nul
+exit /b %errorlevel%
 
-:: Create default stations folder + starter station if none exist
-set "STATIONS_DIR=%TARGET_DIR%\stations"
-if not exist "%STATIONS_DIR%" (
-    mkdir "%STATIONS_DIR%\My Radio" >nul 2>&1
-    (
-        echo Drop your audio files ^(.mp3, .flac, .wav, .ogg, .m4a, .aac, .opus, .wma^) into this folder!
-        echo.
-        echo Want multiple custom stations on the radio wheel?
-        echo Just create more folders inside 'stations\' ^(e.g. 'Synthwave FM', '90s Hip-Hop', 'Chill Lo-Fi'^).
-        echo Each non-empty folder becomes its own station on the GTA VI radio wheel.
-        echo.
-        echo Optional per-station files:
-        echo   icon.png     - Any square image ^(auto-resized to 256x256^) for the wheel icon.
-        echo   station.ini  - Optional overrides: name=, shuffle=, volume=
-    ) > "%STATIONS_DIR%\My Radio\PUT_MUSIC_HERE.txt"
+#__PS_START__
+param(
+    [string]$ScriptDir,
+    [string]$DragTarget
 )
 
-echo.
-echo ============================================================
-echo   Installed successfully!
-echo ============================================================
-echo   Plugin:   %TARGET_DIR%\%ASI_NAME%
-echo   Stations: %STATIONS_DIR%
-echo.
-echo   Next step: Drop your music files into a folder inside:
-echo     %STATIONS_DIR%
-echo   Each subfolder becomes its own radio station in GTA VI!
-echo.
-set "OPEN_NOW="
-set /p "OPEN_NOW=Open the stations folder now? (Y/n): "
-if /i not "%OPEN_NOW%"=="n" start "" explorer "%STATIONS_DIR%"
-echo.
-pause
-goto MAIN_MENU
+$ErrorActionPreference = 'Stop'
+$script:DragTarget = $DragTarget
+$Repo = 'hech765/GTA6-Local-Radio'
+$AsiName = 'local_radio.asi'
+$RunnerExes = @(
+    'vodka.exe', 'vodka-launcher.exe',
+    'larp.exe', 'larpslop.exe',
+    'victory.exe', 'vesper.exe',
+    'foxhound.exe', 'darner.exe', 'oceandrive.exe'
+)
 
-:: ------------------------------------------------------------
-:: [2] Open Stations Folder
-:: ------------------------------------------------------------
-:DO_OPEN_STATIONS
-echo.
-call :PICK_RUNNER
-if "%RUNNER_DIR%"=="" (
-    pause
-    goto MAIN_MENU
-)
-if not exist "%TARGET_DIR%\stations" mkdir "%TARGET_DIR%\stations" >nul 2>&1
-start "" explorer "%TARGET_DIR%\stations"
-goto MAIN_MENU
+function Show-Header {
+    try { Clear-Host } catch {}
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host '  GTA VI Local Multi-Station Radio - Easy Installer' -ForegroundColor White
+    Write-Host "  https://github.com/$Repo" -ForegroundColor DarkGray
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host ''
+}
 
-:: ------------------------------------------------------------
-:: [3] Uninstall (never deletes user music)
-:: ------------------------------------------------------------
-:DO_UNINSTALL
-echo.
-call :PICK_RUNNER
-if "%RUNNER_DIR%"=="" (
-    pause
-    goto MAIN_MENU
-)
-if not exist "%TARGET_DIR%\%ASI_NAME%" (
-    echo %ASI_NAME% is not installed in %TARGET_DIR%.
-    pause
-    goto MAIN_MENU
-)
-del /q "%TARGET_DIR%\%ASI_NAME%" 2>nul
-if errorlevel 1 (
-    echo ERROR: Could not remove %ASI_NAME%. Close GTA VI first.
-    pause
-    goto MAIN_MENU
-)
-del /q "%TARGET_DIR%\local_radio.log" 2>nul
-del /q "%TARGET_DIR%\loudness_cache.tsv" 2>nul
-del /q "%TARGET_DIR%\state.ini" 2>nul
-echo.
-echo Uninstalled %ASI_NAME% from %TARGET_DIR%.
-echo Your music files in 'stations\' and 'local_radio.ini' were kept safe.
-echo.
-pause
-goto MAIN_MENU
+function Test-HasRunnerExe([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    foreach ($exe in $RunnerExes) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $exe) -PathType Leaf) { return $true }
+    }
+    return $false
+}
+
+function Find-RunnerFolders {
+    $found = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $roots = @(
+        $ScriptDir.TrimEnd('\'),
+        (Split-Path -Parent $ScriptDir.TrimEnd('\')),
+        'C:\Games', 'D:\Games', 'E:\Games',
+        (Join-Path $env:USERPROFILE 'Games'),
+        (Join-Path $env:USERPROFILE 'Desktop'),
+        (Join-Path $env:USERPROFILE 'Downloads')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+
+    foreach ($r in $roots) {
+        if (Test-HasRunnerExe $r) {
+            $full = (Resolve-Path -LiteralPath $r).Path
+            if ($seen.Add($full)) { $found.Add($full) }
+        }
+        try {
+            Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                if (Test-HasRunnerExe $_.FullName) {
+                    if ($seen.Add($_.FullName)) { $found.Add($_.FullName) }
+                }
+            }
+        } catch {}
+    }
+    return ,$found
+}
+
+function Select-FolderGui {
+    Add-Type -AssemblyName System.Windows.Forms
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Select your VODKA / Larp runner folder (contains vodka.exe or larp.exe)'
+    $dlg.ShowNewFolderButton = $false
+    $res = $dlg.ShowDialog($owner)
+    $owner.Dispose()
+    if ($res -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.SelectedPath }
+    return $null
+}
+
+function Pick-RunnerFolder {
+    $runnerDir = $null
+
+    if ($script:DragTarget) {
+        if (Test-Path -LiteralPath $script:DragTarget -PathType Container) {
+            $runnerDir = $script:DragTarget
+        } elseif (Test-Path -LiteralPath $script:DragTarget -PathType Leaf) {
+            $runnerDir = Split-Path -Parent $script:DragTarget
+        }
+        $script:DragTarget = $null
+    }
+
+    if (-not $runnerDir) {
+        Write-Host 'Looking for your GTA VI runner folder (vodka.exe, larp.exe, etc.)...' -ForegroundColor DarkGray
+        $candidates = Find-RunnerFolders
+
+        if ($candidates.Count -gt 0) {
+            Write-Host ''
+            Write-Host 'Found runner folder(s):' -ForegroundColor Yellow
+            for ($i = 0; $i -lt $candidates.Count; $i++) {
+                Write-Host ("  [{0}] {1}" -f ($i + 1), $candidates[$i])
+            }
+            Write-Host '  [B] Browse for another folder...'
+            Write-Host ''
+            $pick = Read-Host 'Select folder [1]'
+            if ([string]::IsNullOrWhiteSpace($pick)) { $pick = '1' }
+            if ($pick -match '^[0-9]+$') {
+                $idx = [int]$pick - 1
+                if ($idx -ge 0 -and $idx -lt $candidates.Count) {
+                    $runnerDir = $candidates[$idx]
+                }
+            } elseif ($pick -ieq 'B') {
+                $runnerDir = Select-FolderGui
+            }
+        } else {
+            Write-Host 'No runner folder auto-detected. Opening folder picker...' -ForegroundColor Yellow
+            $runnerDir = Select-FolderGui
+        }
+    }
+
+    if (-not $runnerDir) {
+        Write-Host 'Cancelled.' -ForegroundColor Yellow
+        return $null
+    }
+
+    $runnerDir = $runnerDir.Trim().Trim('"').TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $runnerDir -PathType Container)) {
+        Write-Host "ERROR: Folder does not exist: $runnerDir" -ForegroundColor Red
+        return $null
+    }
+
+    # Warn if user picked the game data folder instead of the runner folder
+    if ((Test-Path -LiteralPath (Join-Path $runnerDir 'game_scarlett_master.exe')) -and -not (Test-HasRunnerExe $runnerDir)) {
+        Write-Host ''
+        Write-Host 'WARNING: That looks like the GTA VI game data folder (game_scarlett_master.exe).' -ForegroundColor Yellow
+        Write-Host 'You should normally select the folder containing vodka.exe or larp.exe instead.' -ForegroundColor Yellow
+        $cont = Read-Host 'Install here anyway? (y/N)'
+        if ($cont -ine 'y') { return $null }
+    }
+
+    return $runnerDir
+}
+
+function Resolve-TargetDir([string]$RunnerDir) {
+    if (Test-Path -LiteralPath (Join-Path $RunnerDir 'plugins') -PathType Container) {
+        return (Join-Path $RunnerDir 'plugins')
+    }
+    if (Test-Path -LiteralPath (Join-Path $RunnerDir 'mods') -PathType Container) {
+        return (Join-Path $RunnerDir 'mods')
+    }
+    if (Test-Path -LiteralPath (Join-Path $RunnerDir 'vise-core.dll') -PathType Leaf) {
+        return (Join-Path $RunnerDir 'plugins')
+    }
+    return (Join-Path $RunnerDir 'mods')
+}
+
+function Do-Install {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+
+    $targetDir = Resolve-TargetDir $runnerDir
+    Write-Host ''
+    Write-Host "Runner folder: $runnerDir" -ForegroundColor DarkGray
+    Write-Host "Target folder: $targetDir" -ForegroundColor Cyan
+
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+
+    # Check for local local_radio.asi beside installer first, otherwise download latest from GitHub
+    $cleanScriptDir = $ScriptDir.TrimEnd('\')
+    $parentScriptDir = Split-Path -Parent $cleanScriptDir
+    $localCandidates = @(
+        (Join-Path $cleanScriptDir $AsiName),
+        (Join-Path $cleanScriptDir "build\$AsiName"),
+        (Join-Path $parentScriptDir $AsiName),
+        (Join-Path $parentScriptDir "build\$AsiName")
+    )
+    $srcAsi = $null
+    foreach ($c in $localCandidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            $srcAsi = $c
+            break
+        }
+    }
+
+    $tempFile = $null
+    try {
+        if (-not $srcAsi) {
+            $url = "https://github.com/$Repo/releases/latest/download/$AsiName"
+            $tempFile = Join-Path $env:TEMP ("local_radio_dl_" + [guid]::NewGuid().ToString('N') + '.asi')
+            Write-Host "Downloading latest $AsiName from GitHub..." -ForegroundColor Cyan
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $url -OutFile $tempFile -UseBasicParsing
+            $srcAsi = $tempFile
+        } else {
+            Write-Host "Using local plugin: $srcAsi" -ForegroundColor DarkGray
+        }
+
+        # Validate PE header (MZ)
+        $bytes = [System.IO.File]::ReadAllBytes($srcAsi)
+        if ($bytes.Length -lt 4096 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid $AsiName binary (missing PE header or file too small)."
+        }
+
+        $destAsi = Join-Path $targetDir $AsiName
+        Copy-Item -LiteralPath $srcAsi -Destination $destAsi -Force
+    } catch {
+        Write-Host ''
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host 'Make sure GTA VI is completely closed and you have an internet connection.' -ForegroundColor Yellow
+        return
+    } finally {
+        if ($tempFile -and (Test-Path -LiteralPath $tempFile)) {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Create default stations folder + starter station if none exist
+    $stationsDir = Join-Path $targetDir 'stations'
+    if (-not (Test-Path -LiteralPath $stationsDir -PathType Container)) {
+        $starter = Join-Path $stationsDir 'My Radio'
+        New-Item -ItemType Directory -Force -Path $starter | Out-Null
+        $guide = @(
+            'Drop your audio files (.mp3, .flac, .wav, .ogg, .m4a, .aac, .opus, .wma) into this folder!',
+            '',
+            'Want multiple custom stations on the radio wheel?',
+            "Just create more folders inside 'stations\' (e.g. 'Synthwave FM', '90s Hip-Hop', 'Chill Lo-Fi').",
+            'Each non-empty folder becomes its own station on the GTA VI radio wheel.',
+            '',
+            'Optional per-station files:',
+            '  icon.png     - Any square image (auto-resized to 256x256) for the wheel icon.',
+            '  station.ini  - Optional overrides: name=, shuffle=, volume='
+        ) -join "`r`n"
+        Set-Content -LiteralPath (Join-Path $starter 'PUT_MUSIC_HERE.txt') -Value $guide -Encoding UTF8
+    }
+
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Green
+    Write-Host '  Installed successfully!' -ForegroundColor Green
+    Write-Host '============================================================' -ForegroundColor Green
+    Write-Host "  Plugin:   $(Join-Path $targetDir $AsiName)"
+    Write-Host "  Stations: $stationsDir"
+    Write-Host ''
+    Write-Host '  Next step: Drop your music files into a folder inside:' -ForegroundColor White
+    Write-Host "    $stationsDir" -ForegroundColor Yellow
+    Write-Host '  Each subfolder becomes its own radio station in GTA VI!' -ForegroundColor White
+    Write-Host ''
+
+    $open = Read-Host 'Open the stations folder now? (Y/n)'
+    if ($open -ine 'n') {
+        Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
+    }
+}
+
+function Do-OpenStations {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    $stationsDir = Join-Path $targetDir 'stations'
+    if (-not (Test-Path -LiteralPath $stationsDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $stationsDir | Out-Null
+    }
+    Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
+}
+
+function Do-Uninstall {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    $destAsi = Join-Path $targetDir $AsiName
+    if (-not (Test-Path -LiteralPath $destAsi -PathType Leaf)) {
+        Write-Host "$AsiName is not installed in $targetDir." -ForegroundColor Yellow
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $destAsi -Force
+        foreach ($extra in @('local_radio.log', 'loudness_cache.tsv', 'state.ini')) {
+            $p = Join-Path $targetDir $extra
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Host ''
+        Write-Host "Uninstalled $AsiName from $targetDir." -ForegroundColor Green
+        Write-Host "Your music files in 'stations\' and 'local_radio.ini' were kept safe." -ForegroundColor DarkGray
+    } catch {
+        Write-Host "ERROR: Could not remove $AsiName. Close GTA VI first. ($($_.Exception.Message))" -ForegroundColor Red
+    }
+}
+
+try {
+    Show-Header
+    while ($true) {
+        Write-Host '  [1] Install / Update Local Radio'
+        Write-Host '  [2] Open Stations Folder (add your music)'
+        Write-Host '  [3] Uninstall Local Radio (keeps your music safe)'
+        Write-Host '  [0] Exit'
+        Write-Host ''
+        $choice = Read-Host 'Choose an option [1]'
+        if ([string]::IsNullOrWhiteSpace($choice)) { $choice = '1' }
+
+        switch ($choice.Trim()) {
+            '1' { Do-Install }
+            '2' { Do-OpenStations }
+            '3' { Do-Uninstall }
+            '0' { exit 0 }
+            default { Write-Host 'Invalid choice.' -ForegroundColor Red }
+        }
+        Write-Host ''
+    }
+} catch {
+    Write-Host ''
+    Write-Host "UNEXPECTED ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+    Write-Host ''
+    Read-Host 'Press Enter to exit'
+    exit 1
+}
