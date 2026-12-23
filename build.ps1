@@ -1,6 +1,7 @@
 param(
     [switch]$RebuildLibs,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$Package
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,4 +64,31 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to build test_core.exe" }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
+}
+
+if ($Package) {
+    Write-Host "[Package] Creating release ZIP and SHA256SUMS.txt..."
+    $stage = Join-Path $build "release_stage"
+    if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+    Copy-Item -LiteralPath $outAsi -Destination (Join-Path $stage "local_radio.asi")
+    Copy-Item -LiteralPath (Join-Path $root "installer\Install-Local-Radio.cmd") -Destination (Join-Path $stage "Install-Local-Radio.cmd")
+    Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $stage "README.md")
+    Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $stage "LICENSE")
+
+    $zipPath = Join-Path $build "GTA6-Local-Radio.zip"
+    if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+    $cmdSrc = Join-Path $root "installer\Install-Local-Radio.cmd"
+    $sums = @(
+        "$((Get-FileHash -Algorithm SHA256 -LiteralPath $outAsi).Hash.ToLower())  local_radio.asi",
+        "$((Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLower())  GTA6-Local-Radio.zip",
+        "$((Get-FileHash -Algorithm SHA256 -LiteralPath $cmdSrc).Hash.ToLower())  Install-Local-Radio.cmd"
+    )
+    $sumsPath = Join-Path $build "SHA256SUMS.txt"
+    Set-Content -LiteralPath $sumsPath -Value ($sums -join "`n") -NoNewline
+    Write-Host "Packaged: $zipPath"
+    Write-Host "Checksums: $sumsPath"
 }
