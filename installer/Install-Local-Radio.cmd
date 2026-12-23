@@ -19,7 +19,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:DragTarget = $DragTarget
-$Repo = 'hech765/GTA6-Local-Radio'
+$Repo = 'hech765/GTA6-Local-Radio-Mod'
 $AsiName = 'local_radio.asi'
 $RunnerExes = @(
     'vodka.exe', 'vodka-launcher.exe',
