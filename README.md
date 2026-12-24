@@ -2,6 +2,8 @@
 
 A local custom radio mod for GTA VI (Xbox 1.0.2.1 running on Windows with VODKA, Larp, VISE, etc.). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
 
+![In-game GTA VI radio wheel showing custom station, live album cover art, track title/artist, and volume bar](assets/screenshot.jpg)
+
 Downloads:
 - [Install-Local-Radio.cmd](https://github.com/hech765/GTA6-Local-Radio-Mod/releases/latest/download/Install-Local-Radio.cmd) (1-click installer)
 - [GTA6-Local-Radio.zip](https://github.com/hech765/GTA6-Local-Radio-Mod/releases/latest/download/GTA6-Local-Radio.zip)
