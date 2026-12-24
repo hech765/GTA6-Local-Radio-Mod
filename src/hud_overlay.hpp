@@ -16,6 +16,8 @@ struct HudSnapshot {
     bool paused = false;
     bool using_gamepad = false;
     float volume = 1.0f;              // Effective station volume (0.0 .. 2.0+)
+    float hud_x = 0.50f;              // Horizontal center (fraction of game width)
+    float hud_y = 0.285f;             // Top edge right under the radio wheel song lines (fraction of height)
     std::string station_name;
 
     // Displayed key labels (derived from local_radio.ini bindings)

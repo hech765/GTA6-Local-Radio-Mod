@@ -57,7 +57,9 @@ void StationManager::ensure_default_files() {
               << "radio_clock = true\n"
               << "remember_position = true\n"
               << "album_art = true\n"
-              << "show_hud = true\n\n"
+              << "show_hud = true\n"
+              << "hud_x = 0.50\n"
+              << "hud_y = 0.285\n\n"
               << "[audio]\n"
               << "volume = 1.0\n"
               << "normalize_lufs = true\n"
@@ -96,6 +98,8 @@ void StationManager::load_config() {
     cfg_.remember_position = parse_bool(ini, "general.remember_position", true);
     cfg_.album_art = parse_bool(ini, "general.album_art", true);
     cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
+    cfg_.hud_x = parse_float(ini, "general.hud_x", 0.50f, 0.10f, 0.90f);
+    cfg_.hud_y = parse_float(ini, "general.hud_y", 0.285f, 0.05f, 0.90f);
     cfg_.master_volume = parse_float(ini, "audio.volume", 1.0f, 0.0f, 3.0f);
     cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", true);
     cfg_.target_lufs = parse_float(ini, "audio.target_lufs", -14.0f, -24.0f, -8.0f);
@@ -448,6 +452,8 @@ void StationManager::control_loop() {
 
     HudSnapshot hsnap;
     hsnap.enabled = cfg_.show_hud;
+    hsnap.hud_x = cfg_.hud_x;
+    hsnap.hud_y = cfg_.hud_y;
     hsnap.key_vol_down = vk_to_label(cfg_.keys.vol_down_vk);
     hsnap.key_vol_up   = vk_to_label(cfg_.keys.vol_up_vk);
     hsnap.key_prev     = vk_to_label(cfg_.keys.prev_vk);

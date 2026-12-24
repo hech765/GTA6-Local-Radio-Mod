@@ -26,6 +26,8 @@ struct GlobalConfig {
     bool remember_position = true;
     bool album_art = true;
     bool show_hud = true;
+    float hud_x = 0.50f;
+    float hud_y = 0.285f;
     bool normalize_lufs = true;
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
