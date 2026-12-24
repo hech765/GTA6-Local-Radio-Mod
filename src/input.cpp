@@ -152,20 +152,20 @@ int parse_vk_name(const std::string& raw, int fallback_vk) {
 std::string vk_to_label(int vk) {
     switch (vk) {
         case 0: return "";
-        case VK_END: return "END";
-        case VK_HOME: return "HOME";
-        case VK_PAUSE: return "PAUSE";
-        case VK_INSERT: return "INS";
-        case VK_DELETE: return "DEL";
-        case VK_PRIOR: return "PGUP";
-        case VK_NEXT: return "PGDN";
+        case VK_END: return "End";
+        case VK_HOME: return "Home";
+        case VK_PAUSE: return "Pause";
+        case VK_INSERT: return "Ins";
+        case VK_DELETE: return "Del";
+        case VK_PRIOR: return "PgUp";
+        case VK_NEXT: return "PgDn";
         case VK_OEM_PLUS: return "+";
         case VK_OEM_MINUS: return "-";
         case VK_OEM_4: return "[";
         case VK_OEM_6: return "]";
-        case VK_MEDIA_NEXT_TRACK: return "NEXT";
-        case VK_MEDIA_PREV_TRACK: return "PREV";
-        case VK_MEDIA_PLAY_PAUSE: return "PLAY";
+        case VK_MEDIA_NEXT_TRACK: return "Next";
+        case VK_MEDIA_PREV_TRACK: return "Prev";
+        case VK_MEDIA_PLAY_PAUSE: return "Play";
         default: break;
     }
     if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
