@@ -217,14 +217,14 @@ struct RenderSurface {
 };
 
 void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
-                bool show_controls_row, float alpha_f, const RECT& game_screen_rc) {
+                float alpha_f, const RECT& game_screen_rc) {
     const int gw = game_screen_rc.right - game_screen_rc.left;
     const int gh = game_screen_rc.bottom - game_screen_rc.top;
     if (gw < 320 || gh < 200) return;
 
     const float sc = std::clamp(static_cast<float>(gh) / 1080.0f, 0.72f, 2.25f);
-    const int card_w = static_cast<int>(std::lround(420.0f * sc));
-    const int card_h = static_cast<int>(std::lround((show_controls_row ? 68.0f : 34.0f) * sc));
+    const int card_w = static_cast<int>(std::lround(360.0f * sc));
+    const int card_h = static_cast<int>(std::lround(34.0f * sc));
     if (!surf.ensure(card_w, card_h)) return;
 
     std::memset(surf.bits, 0, static_cast<size_t>(card_w) * static_cast<size_t>(card_h) * 4);
@@ -242,7 +242,6 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     const FontFamily& fam = (fam_cond.GetLastStatus() == Ok) ? fam_cond : fam_ui;
 
     Font f_pct(&fam, 14.0f * sc, FontStyleBold, UnitPixel);
-    Font f_label(&fam, 13.0f * sc, FontStyleBold, UnitPixel);
     Font f_key(&fam, 11.5f * sc, FontStyleBold, UnitPixel);
 
     const float W = static_cast<float>(card_w);
@@ -251,8 +250,8 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     sf_left.SetLineAlignment(StringAlignmentCenter);
     sf_left.SetFormatFlags(StringFormatFlagsNoWrap);
 
-    // 1. Row 1 (Frameless — identical visual style to Rockstar's [Tab] ───█─── [Q] bar above!)
-    //    Centered horizontally: [Speaker] [-] [━━━━━━━│──────] [+] 100%
+    // Single frameless volume bar — identical visual style to Rockstar's [Tab] ───█─── [Q] bar above
+    // Centered horizontally: [Speaker] [-] [━━━━━━━│──────] [+] 100%
     const float vol_y = 6.0f * sc;
     const float btn_h = 20.0f * sc;
     const float icon_sz = 16.0f * sc;
@@ -285,7 +284,6 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     float tr_h = std::max(4.0f, 4.5f * sc);
     float tr_y = vol_y + (btn_h - tr_h) * 0.5f;
 
-    // Subtle dark backing shadow so the thin bar stays crisp over bright backgrounds
     SolidBrush tr_sh(Color(115, 0, 0, 0));
     g.FillRectangle(&tr_sh, x - 1.0f, tr_y - 1.0f, bar_w + 2.0f, tr_h + 2.5f);
     SolidBrush tr_bg(Color(88, 255, 255, 255));
@@ -303,7 +301,7 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     Pen tick_pen(Color(135, 255, 255, 255), std::max(1.0f, 1.1f * sc));
     g.DrawLine(&tick_pen, mid_x, tr_y - 2.5f * sc, mid_x, tr_y + tr_h + 2.5f * sc);
 
-    // Crisp white indicator notch (same aesthetic as the radio wheel position marker)
+    // Crisp white indicator notch
     float knob_w = std::max(3.5f, 4.0f * sc);
     float knob_h = tr_h + 6.0f * sc;
     float knob_x = std::clamp(x + fill_w - knob_w * 0.5f, x - 1.0f, x + bar_w - knob_w + 1.0f);
@@ -320,55 +318,7 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     Color pct_col = (vol_pct == 0) ? Color(220, 200, 204, 212) : Color(252, 252, 252, 255);
     draw_shadow_text(g, pct_str, f_pct, RectF(x, vol_y, pct_w, btn_h), sf_left, pct_col);
 
-    // 2. Row 2 (Frameless prompt strip — identical style to Rockstar's [Shift] TURN ON)
-    if (show_controls_row) {
-        const float row_y = vol_y + btn_h + 14.0f * sc;
-        const float row_h = 20.0f * sc;
-
-        struct PromptItem {
-            std::wstring k1, k2, caption;
-            float w1 = 0, w2 = 0, lw = 0, total = 0;
-        };
-        std::vector<PromptItem> items;
-        if (s.using_gamepad) {
-            items.push_back({ L"X", L"B", L"TRACK" });
-            items.push_back({ L"RS", L"", s.paused ? L"PLAY" : L"PAUSE" });
-        } else {
-            items.push_back({ utf8_to_wide(s.key_prev), utf8_to_wide(s.key_next), L"TRACK" });
-            items.push_back({ utf8_to_wide(s.key_pause), L"", s.paused ? L"PLAY" : L"PAUSE" });
-        }
-
-        const float item_gap = 20.0f * sc;
-        float total_w = 0.0f;
-        for (size_t i = 0; i < items.size(); ++i) {
-            auto& it = items[i];
-            if (!it.k1.empty()) it.w1 = measure_prompt_width(g, f_key, it.k1, s.using_gamepad, row_h);
-            if (!it.k2.empty()) it.w2 = measure_prompt_width(g, f_key, it.k2, s.using_gamepad, row_h);
-            RectF lbb{};
-            g.MeasureString(it.caption.c_str(), static_cast<INT>(it.caption.size()), &f_label, PointF(0, 0), &sf_left, &lbb);
-            it.lw = lbb.Width + 2.0f;
-            it.total = it.w1 + (it.w2 > 0 ? (4.0f * sc + it.w2) : 0.0f) + 7.0f * sc + it.lw;
-            total_w += it.total + (i > 0 ? item_gap : 0.0f);
-        }
-
-        float cx = (W - total_w) * 0.5f;
-        for (size_t i = 0; i < items.size(); ++i) {
-            const auto& it = items[i];
-            if (i > 0) cx += item_gap;
-            if (!it.k1.empty()) {
-                draw_prompt_badge(g, f_key, it.k1, s.using_gamepad, cx, row_y, it.w1, row_h, 252);
-                cx += it.w1 + (it.w2 > 0 ? 4.0f * sc : 7.0f * sc);
-            }
-            if (!it.k2.empty()) {
-                draw_prompt_badge(g, f_key, it.k2, s.using_gamepad, cx, row_y, it.w2, row_h, 252);
-                cx += it.w2 + 7.0f * sc;
-            }
-            draw_shadow_text(g, it.caption, f_label, RectF(cx, row_y, it.lw + 4.0f, row_h), sf_left, Color(252, 252, 252, 255));
-            cx += it.lw;
-        }
-    }
-
-    // Center horizontally directly underneath GTA VI's radio wheel (SOUVLAKI + song title/artist)
+    // Center horizontally directly underneath GTA VI's radio wheel (station name + song title/artist)
     float hx = std::clamp(s.hud_x, 0.10f, 0.90f);
     float hy = std::clamp(s.hud_y, 0.05f, 0.90f);
     int dst_x = game_screen_rc.left + static_cast<int>(std::lround(gw * hx)) - card_w / 2;
@@ -463,11 +413,7 @@ void HudOverlay::ui_thread_main() {
     // Dirty tracking to avoid redrawing identical frames while wheel stays open
     float last_rendered_alpha = -1.0f;
     float last_rendered_vol = -1.0f;
-    bool last_rendered_controls = false;
-    bool last_rendered_paused = false;
-    bool last_rendered_off = false;
     bool last_rendered_pad = false;
-    std::string last_rendered_name;
     RECT last_game_rc{};
 
     while (running_.load(std::memory_order_relaxed)) {
@@ -498,7 +444,6 @@ void HudOverlay::ui_thread_main() {
         bool focused = (game_hwnd != nullptr) && (GetForegroundWindow() == game_hwnd);
         bool toast_active = (now < toast_until_ms) && s.custom_active;
         bool want_visible = s.enabled && focused && (s.wheel_open || toast_active);
-        bool show_controls = s.wheel_open;
 
         // Smooth fade in (130 ms) / fade out (180 ms)
         float target_alpha = want_visible ? 1.0f : 0.0f;
@@ -530,22 +475,14 @@ void HudOverlay::ui_thread_main() {
 
         bool dirty = (std::fabs(alpha - last_rendered_alpha) > 0.004f) ||
                      (std::fabs(s.volume - last_rendered_vol) > 0.001f) ||
-                     (show_controls != last_rendered_controls) ||
-                     (s.paused != last_rendered_paused) ||
-                     (s.radio_off != last_rendered_off) ||
                      (s.using_gamepad != last_rendered_pad) ||
-                     (s.station_name != last_rendered_name) ||
                      (std::memcmp(&screen_rc, &last_game_rc, sizeof(RECT)) != 0);
 
         if (dirty) {
-            render_hud(hwnd, surf, s, show_controls, alpha, screen_rc);
+            render_hud(hwnd, surf, s, alpha, screen_rc);
             last_rendered_alpha = alpha;
             last_rendered_vol = s.volume;
-            last_rendered_controls = show_controls;
-            last_rendered_paused = s.paused;
-            last_rendered_off = s.radio_off;
             last_rendered_pad = s.using_gamepad;
-            last_rendered_name = s.station_name;
             last_game_rc = screen_rc;
         }
 
