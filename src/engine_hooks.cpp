@@ -1089,6 +1089,64 @@ int detect_active_station(uintptr_t image, bool* out_in_car_playing) {
     return best;
 }
 
+int detect_tuned_station(uintptr_t image) {
+    uintptr_t r = radio_object(image);
+    if (!r) return -1;
+    return station_index_by_ptr(player_station_tuned(image, r));
+}
+
+namespace {
+
+bool hud_component_shown(uintptr_t image, uint32_t component_hash) {
+    if (!image || !mem_readable(image + G_HUD_MANAGER, 8)) return false;
+    uintptr_t mgr = rq(image + G_HUD_MANAGER);
+    if (!mgr || !mem_readable(mgr, 0x30)) return false;
+    uintptr_t entries = rq(mgr + 0x20);
+    uint16_t count = rw(mgr + 0x28);
+    if (!entries || count == 0 || count > 4096) return false;
+    if (!mem_readable(entries, static_cast<size_t>(count) * 16)) return false;
+
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uintptr_t e = entries + static_cast<size_t>(mid) * 16;
+        uint32_t name = rd(e);
+        if (name < component_hash) { lo = mid + 1; continue; }
+        if (name > component_hash) { hi = mid; continue; }
+
+        uintptr_t obj = rq(e + 8);
+        if (!obj || !mem_readable(obj, 0x40)) return false;
+        uintptr_t vt = rq(obj);
+        if (!vt || !mem_readable(vt + 0x28, 8)) return false;
+        if (rq(vt + 0x28) != image + FN_HUD_STATE_METHOD) return false;
+
+        uint32_t flags = rd(obj + 0x34);
+        uint16_t suppressed = rw(obj + 0x38);
+        uint8_t state = rb(obj + 0x3A);
+        // Re-verify table didn't reallocate mid-read
+        if (rq(mgr + 0x20) != entries || rw(mgr + 0x28) != count) return false;
+        bool hidden = (flags & 3u) == 1u;
+        return state == 2 && suppressed == 0 && !hidden;
+    }
+    return false;
+}
+
+} // namespace
+
+bool is_pause_menu_open(uintptr_t image) {
+    return hud_component_shown(image, HUD_PAUSE_MENU);
+}
+
+bool is_radio_wheel_open(uintptr_t image) {
+    if (!hud_component_shown(image, HUD_QUICK_SELECT)) return false;
+    if (hud_component_shown(image, HUD_PAUSE_MENU)) return false;
+    uintptr_t r = radio_object(image);
+    if (!r) return false;
+    // Quick-select HUD is the radio wheel when in a vehicle (or when tuned to a custom station)
+    if (rq(r + O_PLAYER_VEH) != 0) return true;
+    return detect_tuned_station(image) >= 0;
+}
+
 void teardown_all() {
     if (!g_installed.exchange(false, std::memory_order_seq_cst)) return;
     g_active_station.store(-1, std::memory_order_seq_cst);

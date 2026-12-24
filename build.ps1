@@ -34,6 +34,7 @@ $cppSources = @(
     "src\icon_loader.cpp",
     "src\audio_decoder.cpp",
     "src\input.cpp",
+    "src\hud_overlay.cpp",
     "src\station_manager.cpp"
 ) | ForEach-Object { Join-Path $root $_ }
 
@@ -45,7 +46,7 @@ Write-Host "[2/3] Building local_radio.asi (x86_64, C++20, -O3, static runtime).
     -ffunction-sections -fdata-sections -shared -s `
     -static -static-libgcc -static-libstdc++ "-Wl,--gc-sections" `
     $libsObj $cppSources $dllMain `
-    -lpsapi -lole32 -luuid -lmfuuid `
+    -lpsapi -lole32 -luuid -lmfuuid -lgdiplus -lgdi32 `
     -o $outAsi
 if ($LASTEXITCODE -ne 0) { throw "Failed to link local_radio.asi" }
 
@@ -59,7 +60,7 @@ if (-not $SkipTests) {
     & $gpp -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type `
         -static -static-libgcc -static-libstdc++ `
         $libsObj $cppSources $testSrc `
-        -lpsapi -lole32 -luuid -lmfuuid `
+        -lpsapi -lole32 -luuid -lmfuuid -lgdiplus -lgdi32 `
         -o $testExe
     if ($LASTEXITCODE -ne 0) { throw "Failed to build test_core.exe" }
     & $testExe

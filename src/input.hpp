@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include <cstdint>
+#include <string>
 
 namespace lr {
 
@@ -29,20 +30,33 @@ class InputPoller {
 public:
     explicit InputPoller(const ControlKeys& keys);
     // Poll keyboard & XInput controller (only fires when current process owns the foreground window).
+    // Supports hold-to-repeat on Volume Up/Down for smooth slider adjustment.
     ControlAction poll();
+
+    // True if the most recent input activity came from an Xbox/XInput controller.
+    bool using_gamepad() const { return using_gamepad_; }
 
 private:
     ControlKeys keys_;
     bool prev_next_ = false;
     bool prev_prev_ = false;
     bool prev_pause_ = false;
-    bool prev_vup_ = false;
-    bool prev_vdown_ = false;
     bool prev_rescan_ = false;
     bool prev_pad_next_ = false;
     bool prev_pad_prev_ = false;
+    bool prev_pad_pause_ = false;
+
+    // Hold-to-repeat timers for smooth volume adjustment
+    ULONGLONG vup_next_ms_ = 0;
+    ULONGLONG vdown_next_ms_ = 0;
+    ULONGLONG pad_vup_next_ms_ = 0;
+    ULONGLONG pad_vdown_next_ms_ = 0;
+
+    bool using_gamepad_ = false;
+    WORD last_pad_buttons_ = 0;
 };
 
 int parse_vk_name(const std::string& name, int fallback_vk);
+std::string vk_to_label(int vk);
 
 } // namespace lr

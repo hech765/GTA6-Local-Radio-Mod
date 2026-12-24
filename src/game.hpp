@@ -90,6 +90,12 @@ constexpr uint64_t  TEX_DESC_CLASS        = 0x10;       // 256x256 station icon 
 constexpr uintptr_t ICON_LOOKUP_SITES[2]  = { 0x015BE97C, 0x04037A2D };
 constexpr uintptr_t ICON_LOADED_SITES[3]  = { 0x013B88DC, 0x022CAD08, 0x015BE7A6 };
 
+// HUD Component Manager (read-only wheel & pause visibility checks)
+constexpr uintptr_t G_HUD_MANAGER         = 0x0999ABD8;
+constexpr uintptr_t FN_HUD_STATE_METHOD   = 0x04DF8430;
+constexpr uint32_t  HUD_QUICK_SELECT      = 0x2C790E9Cu; // Radio wheel (in vehicle) / weapon wheel (on foot)
+constexpr uint32_t  HUD_PAUSE_MENU        = 0x01C46AD2u;
+
 // Expected function prologues for build verification
 constexpr uint8_t PRO_CREATE_STREAM[6]    = { 0x41, 0x56, 0x56, 0x57, 0x55, 0x53 };
 constexpr uint8_t PRO_TEXT_RESOLVE[6]     = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55 };

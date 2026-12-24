@@ -3,6 +3,7 @@
 #include "audio_decoder.hpp"
 #include "common.hpp"
 #include "engine_hooks.hpp"
+#include "hud_overlay.hpp"
 #include "input.hpp"
 #include "ring_buffer.hpp"
 #include "tags.hpp"
@@ -24,6 +25,7 @@ struct GlobalConfig {
     bool radio_clock = true;
     bool remember_position = true;
     bool album_art = true;
+    bool show_hud = true;
     bool normalize_lufs = true;
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
@@ -82,13 +84,14 @@ private:
     void decoder_loop();
 
     void switch_to_station(int idx);
-    void handle_control_action(ControlAction act);
+    void handle_control_action(ControlAction act, bool& out_bump_toast);
     void publish_now_playing(int idx);
 
     std::filesystem::path base_dir_;
     GlobalConfig cfg_;
     LoudnessCache loudness_;
     StereoRingBuffer<> ring_;
+    HudOverlay hud_;
 
     std::mutex mu_;
     std::condition_variable cv_;

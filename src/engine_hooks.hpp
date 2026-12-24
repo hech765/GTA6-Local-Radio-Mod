@@ -40,6 +40,14 @@ void set_active_audio_station(int idx, float volume_gain);
 // or actively being rendered by any radio emitter in the world.
 int detect_active_station(uintptr_t image, bool* out_in_car_playing = nullptr);
 
+// Returns which custom station index is currently selected/highlighted on the player's radio (-1 if none),
+// even before playback starts (e.g. while browsing the radio wheel).
+int detect_tuned_station(uintptr_t image);
+
+// Read-only HUD state checks (safe on any thread).
+bool is_radio_wheel_open(uintptr_t image);
+bool is_pause_menu_open(uintptr_t image);
+
 // Cleanly restore vtable & function hooks on DLL unload.
 void teardown_all();
 

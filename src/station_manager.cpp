@@ -56,7 +56,8 @@ void StationManager::ensure_default_files() {
               << "shuffle = true\n"
               << "radio_clock = true\n"
               << "remember_position = true\n"
-              << "album_art = true\n\n"
+              << "album_art = true\n"
+              << "show_hud = true\n\n"
               << "[audio]\n"
               << "volume = 1.0\n"
               << "normalize_lufs = true\n"
@@ -94,6 +95,7 @@ void StationManager::load_config() {
     cfg_.radio_clock = parse_bool(ini, "general.radio_clock", true);
     cfg_.remember_position = parse_bool(ini, "general.remember_position", true);
     cfg_.album_art = parse_bool(ini, "general.album_art", true);
+    cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
     cfg_.master_volume = parse_float(ini, "audio.volume", 1.0f, 0.0f, 3.0f);
     cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", true);
     cfg_.target_lufs = parse_float(ini, "audio.target_lufs", -14.0f, -24.0f, -8.0f);
@@ -322,6 +324,7 @@ void StationManager::start(uintptr_t game_image) {
         publish_now_playing(i);
     }
 
+    if (cfg_.show_hud) hud_.start();
     decoder_thread_ = std::thread([this]() { decoder_loop(); });
     control_thread_ = std::thread([this]() { control_loop(); });
 }
@@ -329,6 +332,7 @@ void StationManager::start(uintptr_t game_image) {
 void StationManager::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
+    hud_.stop();
     if (control_thread_.joinable()) control_thread_.join();
     if (decoder_thread_.joinable()) decoder_thread_.join();
     engine::set_active_audio_station(-1, 0.0f);
@@ -366,7 +370,8 @@ void StationManager::switch_to_station(int idx) {
     cv_.notify_all();
 }
 
-void StationManager::handle_control_action(ControlAction act) {
+void StationManager::handle_control_action(ControlAction act, bool& out_bump_toast) {
+    out_bump_toast = false;
     if (act == ControlAction::None) return;
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -415,17 +420,20 @@ void StationManager::handle_control_action(ControlAction act) {
             st.paused = !st.paused;
             st.last_clock_update = std::chrono::steady_clock::now();
             if (st.paused) ring_.request_flush();
+            out_bump_toast = true;
             cv_.notify_all();
             break;
 
         case ControlAction::VolUp:
-            st.volume = std::clamp(st.volume + 0.1f, 0.0f, 3.0f);
+            st.volume = std::clamp(std::round((st.volume + 0.05f) * 20.0f) / 20.0f, 0.0f, 2.0f);
             engine::set_active_audio_station(active_idx_, cfg_.master_volume * st.volume);
+            out_bump_toast = true;
             break;
 
         case ControlAction::VolDown:
-            st.volume = std::clamp(st.volume - 0.1f, 0.0f, 3.0f);
+            st.volume = std::clamp(std::round((st.volume - 0.05f) * 20.0f) / 20.0f, 0.0f, 2.0f);
             engine::set_active_audio_station(active_idx_, cfg_.master_volume * st.volume);
+            out_bump_toast = true;
             break;
 
         default:
@@ -436,6 +444,15 @@ void StationManager::handle_control_action(ControlAction act) {
 void StationManager::control_loop() {
     InputPoller input(cfg_.keys);
     int icon_ticks = 0;
+    uint64_t toast_seq = 0;
+
+    HudSnapshot hsnap;
+    hsnap.enabled = cfg_.show_hud;
+    hsnap.key_vol_down = vk_to_label(cfg_.keys.vol_down_vk);
+    hsnap.key_vol_up   = vk_to_label(cfg_.keys.vol_up_vk);
+    hsnap.key_prev     = vk_to_label(cfg_.keys.prev_vk);
+    hsnap.key_next     = vk_to_label(cfg_.keys.next_vk);
+    hsnap.key_pause    = vk_to_label(cfg_.keys.pause_vk);
 
     while (running_.load(std::memory_order_relaxed)) {
         // Publish custom station icons and apply pending album-cover swaps
@@ -453,9 +470,36 @@ void StationManager::control_loop() {
         }
 
         // Poll keyboard & controller shortcuts
+        bool bump_toast = false;
         ControlAction act = input.poll();
         if (act != ControlAction::None) {
-            handle_control_action(act);
+            handle_control_action(act, bump_toast);
+            if (bump_toast) ++toast_seq;
+        }
+
+        // Update native-style Radio Wheel Volume & Controls HUD
+        if (cfg_.show_hud) {
+            bool wheel_open = engine::is_radio_wheel_open(game_image_);
+            int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
+            int hud_idx = (tuned_idx >= 0) ? tuned_idx : detected;
+
+            hsnap.using_gamepad = input.using_gamepad();
+            hsnap.toast_seq = toast_seq;
+            if (hud_idx >= 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (hud_idx < static_cast<int>(stations_.size())) {
+                    const auto& st = stations_[hud_idx];
+                    hsnap.custom_active = true;
+                    hsnap.wheel_open = wheel_open && (tuned_idx >= 0 || detected >= 0);
+                    hsnap.paused = st.paused;
+                    hsnap.volume = std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
+                    hsnap.station_name = st.name;
+                }
+            } else {
+                hsnap.custom_active = false;
+                hsnap.wheel_open = false;
+            }
+            hud_.update(hsnap);
         }
 
         Sleep(40); // 25 Hz: ~0.01% CPU
