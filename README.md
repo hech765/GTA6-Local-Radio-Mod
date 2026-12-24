@@ -1,6 +1,6 @@
 # GTA6 Local Radio Mod
 
-A local custom radio mod for GTA VI (Xbox 1.0.2.1 running on Windows with VODKA, Larp, VISE, etc.). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
+A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **VODKA**, **Larp**, **Larp More Better (LMB)**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
 
 ![In-game GTA VI radio wheel showing custom station, live album cover art, track title/artist, and volume bar](assets/screenshot.jpg)
 
@@ -15,11 +15,23 @@ Each subfolder you put inside `stations/` becomes its own station on the radio w
 
 Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Completely offline, no extra DLLs or external tools needed, and the decoder thread sleeps when you aren't tuned to a custom station.
 
+## Compatibility & Supported Runners
+
+`local_radio.asi` locates the mapped **GTA VI Xbox Series v1.0.2.1** (`game_scarlett_master.exe`) image dynamically by code signature rather than by runner name, so it works across any runner that runs the `1.0.2.1` build and loads `.asi` plugins:
+
+- **VODKA** (`mods/`)
+- **Larp / Larp More Better (LMB)** (`mods/`)
+- **LarpCity** (`mods/`)
+- **VIctory / Vesper / YOTIKZ / Foxhound / Darner / OceanDrive** (`mods/`)
+- **VISE** (`plugins/`)
+
+`Install-Local-Radio.cmd` automatically detects all of these runner folders and picks `mods/` or `plugins/` accordingly.
+
 ## Install
 
 ### Installer
 1. Close the game.
-2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe` or `larp.exe` is).
+2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `larp-launcher.exe`, `lmb.toml`, etc. is).
 3. Put your music into subfolders inside the `stations/` folder it opens:
 
 ```text
@@ -55,7 +67,7 @@ Designed to have effectively **zero FPS impact** compared to running the unmodde
 
 - **GPU / Render:** No D3D12/Present hooks (does not touch the game's render pipeline, DLSS, or Frame Generation). The HUD layered window stays hidden (`SW_HIDE`, 0% GPU) during gameplay and only draws when the radio wheel is open or volume changes.
 - **CPU:** ~0% when idle (the single decoder thread sleeps on a condition variable when you aren't listening to a custom station), and < 0.2% on modern CPUs while actively decoding at below-normal thread priority. The audio mixer hook is lock-free with zero allocations or syscalls.
-- **Memory & VRAM:** ~4–10 MB RAM total (2.2 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon, and a capped 4 MB 16-slot LRU album cover pool).
+- **Memory & VRAM:** ~4–10 MB RAM total (2.2 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon, and a lazily allocated, capped 8 MB 32-slot LRU album cover pool).
 
 ## Building
 

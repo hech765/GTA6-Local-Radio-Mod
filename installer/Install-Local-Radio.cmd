@@ -21,11 +21,12 @@ $ErrorActionPreference = 'Stop'
 $script:DragTarget = $DragTarget
 $Repo = 'hech765/GTA6-Local-Radio-Mod'
 $AsiName = 'local_radio.asi'
-$RunnerExes = @(
+$RunnerMarkers = @(
     'vodka.exe', 'vodka-launcher.exe',
-    'larp.exe', 'larpslop.exe',
-    'victory.exe', 'vesper.exe',
-    'foxhound.exe', 'darner.exe', 'oceandrive.exe'
+    'larp.exe', 'larp-launcher.exe', 'larpslop.exe', 'larpcity.exe', 'lmb.toml',
+    'victory.exe', 'vesper.exe', 'yotikz.exe',
+    'foxhound.exe', 'darner.exe', 'oceandrive.exe',
+    'vise.exe', 'vise-core.dll'
 )
 
 function Show-Header {
@@ -39,8 +40,8 @@ function Show-Header {
 
 function Test-HasRunnerExe([string]$Dir) {
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
-    foreach ($exe in $RunnerExes) {
-        if (Test-Path -LiteralPath (Join-Path $Dir $exe) -PathType Leaf) { return $true }
+    foreach ($marker in $RunnerMarkers) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $marker) -PathType Leaf) { return $true }
     }
     return $false
 }
@@ -79,7 +80,7 @@ function Select-FolderGui {
     $owner = New-Object System.Windows.Forms.Form
     $owner.TopMost = $true
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Select your VODKA / Larp runner folder (contains vodka.exe or larp.exe)'
+    $dlg.Description = 'Select your GTA VI runner folder (VODKA, Larp, LMB, LarpCity, VIctory, VISE, etc.)'
     $dlg.ShowNewFolderButton = $false
     $res = $dlg.ShowDialog($owner)
     $owner.Dispose()
@@ -100,7 +101,7 @@ function Pick-RunnerFolder {
     }
 
     if (-not $runnerDir) {
-        Write-Host 'Looking for your GTA VI runner folder (vodka.exe, larp.exe, etc.)...' -ForegroundColor DarkGray
+        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, VISE, etc.)...' -ForegroundColor DarkGray
         $candidates = Find-RunnerFolders
 
         if ($candidates.Count -gt 0) {
@@ -142,7 +143,7 @@ function Pick-RunnerFolder {
     if ((Test-Path -LiteralPath (Join-Path $runnerDir 'game_scarlett_master.exe')) -and -not (Test-HasRunnerExe $runnerDir)) {
         Write-Host ''
         Write-Host 'WARNING: That looks like the GTA VI game data folder (game_scarlett_master.exe).' -ForegroundColor Yellow
-        Write-Host 'You should normally select the folder containing vodka.exe or larp.exe instead.' -ForegroundColor Yellow
+        Write-Host 'You should normally select the folder containing your runner (vodka.exe, larp.exe, larp-launcher.exe, etc.) instead.' -ForegroundColor Yellow
         $cont = Read-Host 'Install here anyway? (y/N)'
         if ($cont -ine 'y') { return $null }
     }
