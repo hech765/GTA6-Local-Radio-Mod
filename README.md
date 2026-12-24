@@ -11,7 +11,7 @@ Downloads:
 
 Each subfolder you put inside `stations/` becomes its own station on the radio wheel (up to 32 stations). Audio is fed into the game's WavePlayer mixer at 48 kHz stereo, so it comes from car speakers, muffles behind doors, fades with distance, and uses the normal radio volume setting.
 
-Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder for the wheel icon. Completely offline, no extra DLLs or external tools needed, and the decoder thread sleeps when you aren't tuned to a custom station.
+Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Completely offline, no extra DLLs or external tools needed, and the decoder thread sleeps when you aren't tuned to a custom station.
 
 ## Install
 

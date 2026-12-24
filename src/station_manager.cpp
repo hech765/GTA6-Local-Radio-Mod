@@ -55,7 +55,8 @@ void StationManager::ensure_default_files() {
               << "stations_dir = stations\n"
               << "shuffle = true\n"
               << "radio_clock = true\n"
-              << "remember_position = true\n\n"
+              << "remember_position = true\n"
+              << "album_art = true\n\n"
               << "[audio]\n"
               << "volume = 1.0\n"
               << "normalize_lufs = true\n"
@@ -92,6 +93,7 @@ void StationManager::load_config() {
     cfg_.shuffle = parse_bool(ini, "general.shuffle", true);
     cfg_.radio_clock = parse_bool(ini, "general.radio_clock", true);
     cfg_.remember_position = parse_bool(ini, "general.remember_position", true);
+    cfg_.album_art = parse_bool(ini, "general.album_art", true);
     cfg_.master_volume = parse_float(ini, "audio.volume", 1.0f, 0.0f, 3.0f);
     cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", true);
     cfg_.target_lufs = parse_float(ini, "audio.target_lufs", -14.0f, -24.0f, -8.0f);
@@ -339,6 +341,10 @@ void StationManager::switch_to_station(int idx) {
     auto now = std::chrono::steady_clock::now();
     if (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size())) {
         stations_[active_idx_].last_clock_update = now;
+        // Revert inactive station's wheel tile back to its own station logo
+        if (cfg_.album_art && active_idx_ != idx) {
+            engine::set_station_cover(active_idx_, 0, {});
+        }
     }
 
     active_idx_ = idx;
@@ -432,8 +438,8 @@ void StationManager::control_loop() {
     int icon_ticks = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
-        // Publish custom station icons once the game finishes loading its own
-        if ((icon_ticks++ % 8) == 0) {
+        // Publish custom station icons and apply pending album-cover swaps
+        if ((icon_ticks++ % 5) == 0) {
             engine::keep_icons(game_image_);
         }
 
@@ -477,6 +483,7 @@ void StationManager::decoder_loop() {
         bool want_seek = false;
         double seek_sec = 0.0;
         std::filesystem::path track_path;
+        std::filesystem::path station_dir;
         TrackTags tags;
 
         {
@@ -496,6 +503,7 @@ void StationManager::decoder_loop() {
             cur_track = st.order[st.order_pos];
             ensure_track_tags(st, cur_track);
             track_path = st.tracks[cur_track].path;
+            station_dir = st.dir;
             tags = st.tracks[cur_track].tags;
             want_seek = need_seek_;
             seek_sec = seek_target_sec_;
@@ -542,6 +550,21 @@ void StationManager::decoder_loop() {
                 ? loudness_.get_track_gain(track_path, tags.has_replaygain, tags.replaygain_db, cfg_.target_lufs)
                 : 1.0f;
             loudness_.save();
+
+            // Update the station's wheel tile to the playing track's embedded album cover (or revert to station logo)
+            if (cfg_.album_art) {
+                auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
+                if (!raw_cover.empty()) {
+                    auto px = decode_image_to_256(raw_cover.data(), raw_cover.size());
+                    if (px.size() == kIconBytes) {
+                        engine::set_station_cover(cur_station, hash_icon_pixels(px), std::move(px));
+                    } else {
+                        engine::set_station_cover(cur_station, 0, {});
+                    }
+                } else {
+                    engine::set_station_cover(cur_station, 0, {});
+                }
+            }
 
             if (want_seek && seek_sec > 0.5) {
                 dec.seek_seconds(seek_sec);

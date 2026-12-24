@@ -153,6 +153,151 @@ void test_row_scan() {
     std::printf("[PASS] RowScan hook logic\n");
 }
 
+// Valid 1x1 solid red PNG (RGB 255, 0, 0)
+const std::vector<uint8_t>& tiny_red_png() {
+    static const std::vector<uint8_t> kPng = {
+        0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A, 0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01, 0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+        0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41, 0x54,0x78,0x9C,0x63,0xF8,0xCF,0xC0,0x00,
+        0x00,0x03,0x01,0x01,0x00,0x18,0xDD,0x8D, 0xB0,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+        0x44,0xAE,0x42,0x60,0x82
+    };
+    return kPng;
+}
+
+void push_be32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    b.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void push_syncsafe(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>((v >> 21) & 0x7F));
+    b.push_back(static_cast<uint8_t>((v >> 14) & 0x7F));
+    b.push_back(static_cast<uint8_t>((v >> 7) & 0x7F));
+    b.push_back(static_cast<uint8_t>(v & 0x7F));
+}
+
+void test_embedded_album_covers_and_view_steer() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "lr_test_covers";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "AlbumSub", ec);
+    const auto& png = tiny_red_png();
+
+    // 1. MP3 with ID3v2.3 APIC frame (Front Cover = 3)
+    {
+        std::vector<uint8_t> apic;
+        apic.push_back(0); // ISO-8859-1
+        const char* mime = "image/png";
+        apic.insert(apic.end(), mime, mime + std::strlen(mime) + 1);
+        apic.push_back(3); // Front Cover
+        apic.push_back(0); // Empty desc
+        apic.insert(apic.end(), png.begin(), png.end());
+
+        std::vector<uint8_t> file = { 'I', 'D', '3', 3, 0, 0 };
+        push_syncsafe(file, static_cast<uint32_t>(10 + apic.size()));
+        file.insert(file.end(), { 'A', 'P', 'I', 'C' });
+        push_be32(file, static_cast<uint32_t>(apic.size()));
+        file.insert(file.end(), { 0, 0 });
+        file.insert(file.end(), apic.begin(), apic.end());
+
+        auto p = tmp_dir / "track.mp3";
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        f.close();
+
+        auto got = lr::extract_track_cover_bytes(p, tmp_dir);
+        assert(got == png);
+        auto px = lr::decode_image_to_256(got.data(), got.size());
+        assert(px.size() == lr::kIconBytes);
+        assert(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        assert(lr::hash_icon_pixels(px) != 0);
+    }
+
+    // 2. FLAC with METADATA_BLOCK_PICTURE (type 6)
+    {
+        std::vector<uint8_t> pic;
+        push_be32(pic, 3); // Front Cover
+        push_be32(pic, 9);
+        const char* mime = "image/png";
+        pic.insert(pic.end(), mime, mime + 9);
+        push_be32(pic, 0); // desc
+        push_be32(pic, 1); push_be32(pic, 1); push_be32(pic, 24); push_be32(pic, 0);
+        push_be32(pic, static_cast<uint32_t>(png.size()));
+        pic.insert(pic.end(), png.begin(), png.end());
+
+        std::vector<uint8_t> file = { 'f', 'L', 'a', 'C' };
+        uint32_t plen = static_cast<uint32_t>(pic.size());
+        file.push_back(0x80 | 6); // last=1, type=6
+        file.push_back(static_cast<uint8_t>((plen >> 16) & 0xFF));
+        file.push_back(static_cast<uint8_t>((plen >> 8) & 0xFF));
+        file.push_back(static_cast<uint8_t>(plen & 0xFF));
+        file.insert(file.end(), pic.begin(), pic.end());
+
+        auto p = tmp_dir / "track.flac";
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        f.close();
+
+        auto got = lr::extract_track_cover_bytes(p, tmp_dir);
+        assert(got == png);
+    }
+
+    // 3. MP4/M4A with moov -> udta -> meta -> ilst -> covr -> data
+    {
+        auto wrap = [](const char* id, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> box;
+            push_be32(box, static_cast<uint32_t>(8 + body.size()));
+            box.insert(box.end(), id, id + 4);
+            box.insert(box.end(), body.begin(), body.end());
+            return box;
+        };
+        std::vector<uint8_t> data_body = { 0,0,0,14, 0,0,0,0 }; // PNG type=14
+        data_body.insert(data_body.end(), png.begin(), png.end());
+        auto covr = wrap("covr", wrap("data", data_body));
+        auto ilst = wrap("ilst", covr);
+        std::vector<uint8_t> meta_body = { 0,0,0,0 }; // version+flags
+        meta_body.insert(meta_body.end(), ilst.begin(), ilst.end());
+        auto moov = wrap("moov", wrap("udta", wrap("meta", meta_body)));
+
+        auto p = tmp_dir / "track.m4a";
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(moov.data()), static_cast<std::streamsize>(moov.size()));
+        f.close();
+
+        auto got = lr::extract_track_cover_bytes(p, tmp_dir);
+        assert(got == png);
+    }
+
+    // 4. Album subfolder sidecar cover.png fallback
+    {
+        auto p = tmp_dir / "AlbumSub" / "untagged.mp3";
+        { std::ofstream f(p, std::ios::binary); f << "dummy"; }
+        auto cov = tmp_dir / "AlbumSub" / "cover.png";
+        { std::ofstream f(cov, std::ios::binary); f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size())); }
+        auto got = lr::extract_track_cover_bytes(p, tmp_dir);
+        assert(got == png);
+    }
+
+    // 5. Safe wheel view descriptor steering
+    {
+        uintptr_t view[4] = { 0, 123, 456, 0x1111 };
+        uintptr_t v = reinterpret_cast<uintptr_t>(view);
+        assert(lr::engine::test_steer_view(v, 0x1111, 0x2222) == 0x2222);
+        assert(view[3] == 0x2222);
+        assert(lr::engine::test_steer_view(v, 0x2222, 0x1111) == 0x1111);
+        assert(view[3] == 0x1111);
+        view[3] = 0x9999; // changed under us -> must stop and leave untouched
+        assert(lr::engine::test_steer_view(v, 0x1111, 0x2222) == 0);
+        assert(view[3] == 0x9999);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[PASS] Embedded Album Covers (MP3/FLAC/M4A/sidecar) & View Steer\n");
+}
+
 } // namespace
 
 int main() {
@@ -161,6 +306,7 @@ int main() {
     test_audio_decoder_and_loudness();
     test_tags_and_icon();
     test_row_scan();
+    test_embedded_album_covers_and_view_steer();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

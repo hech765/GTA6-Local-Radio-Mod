@@ -61,9 +61,20 @@ struct StationRuntime {
 
     // Icon texture state
     uintptr_t icon_pixels = 0;     // VirtualAlloc'd 256 KB linear RGBA8 buffer
-    uintptr_t icon_tex = 0;
-    uintptr_t icon_slot = 0;
+    uintptr_t icon_tex = 0;        // stable base texture held in icon_slot
+    uintptr_t icon_slot = 0;       // 16-byte mip slot address
+    uintptr_t icon_record = 0;     // original descriptor record of icon_tex's view
+    uintptr_t view_record = 0;     // descriptor record we last left in icon_tex's view (0 = stopped)
+    uintptr_t shown_tex = 0;       // currently displayed texture (base or cached cover)
     std::atomic<uintptr_t> icon_entry{0};
+
+    // Pending album cover update (guarded by g_art_mu)
+    bool art_dirty = false;
+    bool want_has_art = false;
+    uint64_t want_art_hash = 0;
+    std::vector<uint8_t> want_art_pixels;
+    bool shown_has_art = false;
+    uint64_t shown_art_hash = 0;
 
     // Audio activity tracking (written from mixer thread with zero syscalls)
     std::atomic<uint32_t> last_audio_tick{0};
@@ -111,8 +122,22 @@ std::atomic<uintptr_t> g_solo_wp{0};
 std::atomic<uintptr_t> g_mute_wp{0};
 
 std::mutex g_icon_mu;
+std::mutex g_art_mu;
 bool g_icons_all_published = false;
 bool g_icon_hooks_in = false;
+
+// Shared LRU pool of cover-art textures (16 * 256 KB = 4 MB max across all stations).
+// A cover buffer currently displayed on any station's wheel slot is never overwritten.
+constexpr size_t kMaxCoverTextures = 16;
+struct CoverTex {
+    uint64_t hash = 0;
+    uintptr_t buf = 0;
+    uintptr_t tex = 0;
+    uint64_t last_used = 0;
+};
+std::vector<CoverTex> g_covers;
+uint64_t g_cover_clock = 0;
+ULONGLONG g_last_art_swap_ms = 0;
 
 // ---- Helpers ----
 void copy_utf8_trunc(char* dst, size_t dst_cap, const std::string& src) {
@@ -407,7 +432,8 @@ bool publish_station_icon(uintptr_t image, int idx) {
         return false;
     }
     uintptr_t view = rq(tex + 0x28);
-    if (!view || !rq(view + 0x18)) {
+    uintptr_t record = view ? rq(view + 0x18) : 0;
+    if (!view || !record) {
         Logger::write("icon: tex view not ready for station %d", idx);
         return false;
     }
@@ -432,10 +458,148 @@ bool publish_station_icon(uintptr_t image, int idx) {
 
     st.icon_tex = tex;
     st.icon_slot = s;
+    st.icon_record = record;
+    st.view_record = record;
+    st.shown_tex = tex;
     st.icon_entry.store(entry_page, std::memory_order_release);
     Logger::write("icon: station[%d] '%s' published (slot 0x%x, tex 0x%llX)",
                   idx, st.name_buf, slot_idx, static_cast<unsigned long long>(tex));
     return true;
+}
+
+uintptr_t tex_view_record(uintptr_t tex) {
+    if (!tex) return 0;
+    uintptr_t view = rq(tex + 0x28);
+    return view ? rq(view + 0x18) : 0;
+}
+
+// Single aligned pointer swap on the stable view's descriptor record (+0x18).
+// Stops writing permanently (returns 0) if anything outside our mod changed the view pointer.
+uintptr_t steer_view_record(uintptr_t view, uintptr_t expected_left, uintptr_t new_record) {
+    if (!expected_left || !view || rq(view + 0x18) != expected_left) return 0;
+    if (!new_record || new_record == expected_left) return expected_left;
+    wq(view + 0x18, new_record);
+    return new_record;
+}
+
+bool slot_is_intact(uintptr_t s, uintptr_t tex) {
+    return s != 0 && tex != 0 && rq(s) == tex && rd(s + 8) == 1;
+}
+
+bool cover_tex_in_use(uintptr_t tex, int station_count) {
+    for (int i = 0; i < station_count; ++i) {
+        if (g_st[i].shown_tex == tex) return true;
+    }
+    return false;
+}
+
+uintptr_t acquire_cover_texture(uintptr_t image, uint64_t hash, const std::vector<uint8_t>& px,
+                                uint64_t owner_key, int station_count) {
+    ++g_cover_clock;
+    // 1. Reuse cached cover texture if already present
+    for (auto& c : g_covers) {
+        if (c.tex && c.hash == hash) {
+            c.last_used = g_cover_clock;
+            return c.tex;
+        }
+    }
+
+    // 2. Pick an empty slot, grow up to kMaxCoverTextures, or evict LRU not currently displayed
+    size_t slot = SIZE_MAX;
+    for (size_t i = 0; i < g_covers.size(); ++i) {
+        if (g_covers[i].tex == 0) { slot = i; break; }
+    }
+    if (slot == SIZE_MAX && g_covers.size() < kMaxCoverTextures) {
+        uintptr_t buf = reinterpret_cast<uintptr_t>(
+            VirtualAlloc(nullptr, 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!buf) return 0;
+        g_covers.push_back({ 0, buf, 0, 0 });
+        slot = g_covers.size() - 1;
+    }
+    if (slot == SIZE_MAX) {
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < g_covers.size(); ++i) {
+            if (!cover_tex_in_use(g_covers[i].tex, station_count) && g_covers[i].last_used < oldest) {
+                oldest = g_covers[i].last_used;
+                slot = i;
+            }
+        }
+    }
+    if (slot == SIZE_MAX) return 0;
+
+    auto& c = g_covers[slot];
+    c.hash = 0;
+    c.tex = 0;
+    std::memcpy(reinterpret_cast<void*>(c.buf), px.data(), kIconBytes);
+    uintptr_t tex = create_icon_texture(image, c.buf, owner_key);
+    if (!tex || !tex_view_record(tex)) return 0;
+
+    c.hash = hash;
+    c.tex = tex;
+    c.last_used = g_cover_clock;
+    return tex;
+}
+
+void update_station_covers_locked(uintptr_t image, int n) {
+    ULONGLONG now_ms = GetTickCount64();
+    if (g_last_art_swap_ms && (now_ms - g_last_art_swap_ms) < 200) return;
+
+    for (int i = 0; i < n; ++i) {
+        auto& st = g_st[i];
+        if (!st.icon_tex || st.icon_entry.load(std::memory_order_relaxed) == 0) continue;
+
+        if (!slot_is_intact(st.icon_slot, st.icon_tex)) {
+            st.icon_entry.store(0, std::memory_order_release);
+            st.view_record = 0;
+            Logger::write("icon: station[%d] mip slot changed under us; icon disabled", i);
+            continue;
+        }
+        if (st.view_record == 0) continue;
+
+        bool has_art = false;
+        uint64_t art_hash = 0;
+        std::vector<uint8_t> pixels;
+        {
+            std::lock_guard<std::mutex> alk(g_art_mu);
+            if (!st.art_dirty) continue;
+            st.art_dirty = false;
+            has_art = st.want_has_art;
+            art_hash = st.want_art_hash;
+            pixels = std::move(st.want_art_pixels);
+            st.want_art_pixels.clear();
+        }
+
+        if (has_art == st.shown_has_art && (!has_art || art_hash == st.shown_art_hash)) {
+            continue;
+        }
+
+        uintptr_t target_tex = st.icon_tex;
+        uintptr_t target_rec = st.icon_record;
+        if (has_art && pixels.size() == kIconBytes) {
+            uintptr_t ctex = acquire_cover_texture(image, art_hash, pixels, st.icon_key, n);
+            if (ctex) {
+                uintptr_t crec = tex_view_record(ctex);
+                if (crec) {
+                    target_tex = ctex;
+                    target_rec = crec;
+                }
+            }
+        }
+
+        uintptr_t view = rq(st.icon_tex + 0x28);
+        uintptr_t now_rec = steer_view_record(view, st.view_record, target_rec);
+        st.view_record = now_rec;
+        if (now_rec != 0) {
+            st.shown_tex = target_tex;
+            st.shown_has_art = (target_tex != st.icon_tex);
+            st.shown_art_hash = st.shown_has_art ? art_hash : 0;
+            g_last_art_swap_ms = now_ms;
+        } else {
+            Logger::write("icon: station[%d] view changed under us; stopped cover swaps", i);
+        }
+        // Limit to one texture creation/swap per keep_icons tick to avoid frame hitches
+        break;
+    }
 }
 
 // ---- 4. Real-Time WavePlayer GenerateFrame Hook ----
@@ -837,29 +1001,35 @@ bool install_all(uintptr_t image, const std::vector<StationInit>& stations, Ster
 }
 
 void keep_icons(uintptr_t image) {
-    if (!g_icon_hooks_in || g_icons_all_published) return;
+    if (!g_icon_hooks_in) return;
     std::lock_guard<std::mutex> lk(g_icon_mu);
-    if (g_icons_all_published) return;
 
     ensure_title_tls(image);
-    if (!game_icons_are_loaded(image)) return;
-
     int n = g_station_count.load(std::memory_order_acquire);
-    int published_now = 0;
-    bool all_done = true;
-    for (int i = 0; i < n; ++i) {
-        if (g_st[i].icon_entry.load(std::memory_order_relaxed) != 0) continue;
-        if (publish_station_icon(image, i)) {
-            ++published_now;
-        } else {
-            all_done = false;
+
+    if (!g_icons_all_published) {
+        if (!game_icons_are_loaded(image)) return;
+
+        int published_now = 0;
+        bool all_done = true;
+        for (int i = 0; i < n; ++i) {
+            if (g_st[i].icon_entry.load(std::memory_order_relaxed) != 0) continue;
+            if (publish_station_icon(image, i)) {
+                ++published_now;
+            } else {
+                all_done = false;
+            }
         }
+        if (published_now > 0) {
+            uintptr_t r = radio_object(image);
+            if (r) set_changed(r);
+            g_last_art_swap_ms = GetTickCount64(); // let base icons render first before swapping covers
+        }
+        if (all_done) g_icons_all_published = true;
+        return;
     }
-    if (published_now > 0) {
-        uintptr_t r = radio_object(image);
-        if (r) set_changed(r);
-    }
-    if (all_done) g_icons_all_published = true;
+
+    update_station_covers_locked(image, n);
 }
 
 void set_station_song(int idx, const std::string& title, const std::string& artist) {
@@ -868,6 +1038,18 @@ void set_station_song(int idx, const std::string& title, const std::string& arti
     copy_utf8_trunc(g_st[idx].title_buf, sizeof(g_st[idx].title_buf), title);
     copy_utf8_trunc(g_st[idx].artist_buf, sizeof(g_st[idx].artist_buf), artist);
     g_st[idx].song_gen.fetch_add(1, std::memory_order_release);
+}
+
+void set_station_cover(int idx, uint64_t pixel_hash, std::vector<uint8_t> rgba_256) {
+    int n = g_station_count.load(std::memory_order_acquire);
+    if (idx < 0 || idx >= n) return;
+    bool has_art = (rgba_256.size() == kIconBytes && pixel_hash != 0);
+    std::lock_guard<std::mutex> alk(g_art_mu);
+    auto& st = g_st[idx];
+    st.want_has_art = has_art;
+    st.want_art_hash = has_art ? pixel_hash : 0;
+    st.want_art_pixels = has_art ? std::move(rgba_256) : std::vector<uint8_t>{};
+    st.art_dirty = true;
 }
 
 void set_active_audio_station(int idx, float volume_gain) {
@@ -920,6 +1102,19 @@ void teardown_all() {
         Sleep(15);
     }
 
+    // Restore all station views back to their original base icons before unhooking
+    {
+        std::lock_guard<std::mutex> ilk(g_icon_mu);
+        int n = g_station_count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            if (g_st[i].icon_tex && g_st[i].view_record && g_st[i].icon_record) {
+                steer_view_record(rq(g_st[i].icon_tex + 0x28), g_st[i].view_record, g_st[i].icon_record);
+                g_st[i].view_record = 0;
+            }
+            g_st[i].icon_entry.store(0, std::memory_order_release);
+        }
+    }
+
     std::lock_guard<std::mutex> lk(g_patch_mu);
     size_t restored = hook::undo_patches(g_patches);
     Logger::write("engine: teardown complete (%zu hooks restored)", restored);
@@ -927,6 +1122,10 @@ void teardown_all() {
 
 void test_row_scan_entry(uintptr_t rows, uint16_t count, uint32_t hash, uintptr_t out) {
     row_scan_hook(rows, count, hash, out);
+}
+
+uintptr_t test_steer_view(uintptr_t view, uintptr_t expected_left, uintptr_t new_record) {
+    return steer_view_record(view, expected_left, new_record);
 }
 
 } // namespace lr::engine

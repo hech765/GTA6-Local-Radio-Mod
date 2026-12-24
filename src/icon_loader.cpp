@@ -116,6 +116,28 @@ std::vector<uint8_t> generate_badge(const std::string& name, int index) {
 
 } // namespace
 
+std::vector<uint8_t> decode_image_to_256(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > 16 * 1024 * 1024) return {};
+    int w = 0, h = 0, ch = 0;
+    unsigned char* img = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &ch, 4);
+    if (!img || w <= 0 || h <= 0) {
+        if (img) stbi_image_free(img);
+        return {};
+    }
+    auto resized = resize_cover_256(img, w, h);
+    stbi_image_free(img);
+    return resized;
+}
+
+uint64_t hash_icon_pixels(const std::vector<uint8_t>& px) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint8_t b : px) {
+        h ^= b;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& station_dir,
                                                    const std::string& station_name,
                                                    int station_index) {
@@ -127,18 +149,12 @@ std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& 
         std::ifstream f(p, std::ios::binary);
         if (!f) continue;
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (raw.empty()) continue;
-
-        int w = 0, h = 0, ch = 0;
-        unsigned char* img = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
-        if (img && w > 0 && h > 0) {
-            auto resized = resize_cover_256(img, w, h);
-            stbi_image_free(img);
-            Logger::write("icon: loaded '%s' (%dx%d) for station '%s'",
-                          wide_to_utf8(p.filename().wstring()).c_str(), w, h, station_name.c_str());
+        auto resized = decode_image_to_256(raw.data(), raw.size());
+        if (resized.size() == kIconBytes) {
+            Logger::write("icon: loaded '%s' for station '%s'",
+                          wide_to_utf8(p.filename().wstring()).c_str(), station_name.c_str());
             return resized;
         }
-        if (img) stbi_image_free(img);
     }
 
     return generate_badge(station_name, station_index);

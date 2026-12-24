@@ -23,6 +23,7 @@ struct GlobalConfig {
     bool shuffle = true;
     bool radio_clock = true;
     bool remember_position = true;
+    bool album_art = true;
     bool normalize_lufs = true;
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
