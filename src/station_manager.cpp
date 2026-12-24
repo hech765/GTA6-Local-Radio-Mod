@@ -347,11 +347,12 @@ void StationManager::stop() {
 
 void StationManager::switch_to_station(int idx) {
     auto now = std::chrono::steady_clock::now();
-    if (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size())) {
-        stations_[active_idx_].last_clock_update = now;
+    int prev_idx = active_idx_;
+    if (prev_idx >= 0 && prev_idx < static_cast<int>(stations_.size())) {
+        stations_[prev_idx].last_clock_update = now;
         // Revert inactive station's wheel tile back to its own station logo
-        if (cfg_.album_art && active_idx_ != idx) {
-            engine::set_station_cover(active_idx_, 0, {});
+        if (cfg_.album_art && prev_idx != idx) {
+            engine::set_station_cover(prev_idx, 0, {});
         }
     }
 
@@ -370,6 +371,9 @@ void StationManager::switch_to_station(int idx) {
     } else {
         ++command_gen_;
         engine::set_active_audio_station(-1, 0.0f);
+        if (prev_idx >= 0 && prev_idx < static_cast<int>(stations_.size())) {
+            Logger::write("radio: off (was [%d] '%s')", prev_idx, stations_[prev_idx].name.c_str());
+        }
     }
     cv_.notify_all();
 }
@@ -461,8 +465,8 @@ void StationManager::control_loop() {
     hsnap.key_pause    = vk_to_label(cfg_.keys.pause_vk);
 
     while (running_.load(std::memory_order_relaxed)) {
-        // Publish custom station icons and apply pending album-cover swaps
-        if ((icon_ticks++ % 5) == 0) {
+        // Publish custom station icons and apply pending album-cover swaps (~12.5 Hz)
+        if ((icon_ticks++ % 2) == 0) {
             engine::keep_icons(game_image_);
         }
 
@@ -598,23 +602,62 @@ void StationManager::decoder_loop() {
                 }
             }
 
+            // Update the station's wheel tile IMMEDIATELY (before any slow first-play LUFS scan)
+            // and re-verify under lock that this station & track are still active so a fast skip,
+            // station switch, or radio-OFF revert can never be overwritten by a stale decode.
+            if (cfg_.album_art) {
+                auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
+                std::vector<uint8_t> px;
+                uint64_t cov_hash = 0;
+                if (!raw_cover.empty()) {
+                    px = decode_image_to_256(raw_cover.data(), raw_cover.size());
+                    if (px.size() == kIconBytes) {
+                        cov_hash = hash_icon_pixels(px);
+                    } else {
+                        px.clear();
+                    }
+                }
+                bool still_current = false;
+                std::string st_name;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    still_current = (cur_station == active_idx_ &&
+                                     cur_gen == command_gen_ &&
+                                     cur_station < static_cast<int>(stations_.size()) &&
+                                     !stations_[cur_station].paused);
+                    if (still_current) {
+                        st_name = stations_[cur_station].name;
+                        if (cov_hash != 0) {
+                            engine::set_station_cover(cur_station, cov_hash, std::move(px));
+                        } else {
+                            engine::set_station_cover(cur_station, 0, {});
+                        }
+                    }
+                }
+                if (still_current) {
+                    Logger::write("radio: [%d] '%s' playing '%s' (cover %016llX)",
+                                  cur_station, st_name.c_str(),
+                                  wide_to_utf8(track_path.filename().wstring()).c_str(),
+                                  static_cast<unsigned long long>(cov_hash));
+                } else {
+                    dec.close();
+                    open_track = SIZE_MAX;
+                    continue;
+                }
+            }
+
             track_gain = cfg_.normalize_lufs
                 ? loudness_.get_track_gain(track_path, tags.has_replaygain, tags.replaygain_db, cfg_.target_lufs)
                 : 1.0f;
             loudness_.save();
 
-            // Update the station's wheel tile to the playing track's embedded album cover (or revert to station logo)
-            if (cfg_.album_art) {
-                auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
-                if (!raw_cover.empty()) {
-                    auto px = decode_image_to_256(raw_cover.data(), raw_cover.size());
-                    if (px.size() == kIconBytes) {
-                        engine::set_station_cover(cur_station, hash_icon_pixels(px), std::move(px));
-                    } else {
-                        engine::set_station_cover(cur_station, 0, {});
-                    }
-                } else {
-                    engine::set_station_cover(cur_station, 0, {});
+            // Bail out right away if user switched stations / skipped while LUFS scan ran
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (cur_station != active_idx_ || cur_gen != command_gen_ || stations_[cur_station].paused) {
+                    dec.close();
+                    open_track = SIZE_MAX;
+                    continue;
                 }
             }
 

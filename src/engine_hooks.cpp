@@ -16,6 +16,7 @@ constexpr uint32_t kTitleKeyBase  = 0x7A200000u; // + i * 64 + (gen % 64)
 constexpr uint32_t kArtistKeyBase = 0x7A300000u; // + i * 64 + (gen % 64)
 constexpr uint32_t kKeysPerStation = 64;
 constexpr uint64_t kIconKeyBase   = 0xF878D05E3192CA00ULL; // + i (0..31)
+constexpr uint64_t kCoverKeyBase  = 0xF878D05E3192CB00ULL; // unique owner key per cover texture
 
 constexpr float kHeadroomMaxDb    = 24.0f;
 constexpr uint32_t kSlotMargin    = 256;
@@ -126,9 +127,9 @@ std::mutex g_art_mu;
 bool g_icons_all_published = false;
 bool g_icon_hooks_in = false;
 
-// Shared LRU pool of cover-art textures (16 * 256 KB = 4 MB max across all stations).
+// Shared LRU pool of cover-art textures (32 * 256 KB = 8 MB max, allocated lazily).
 // A cover buffer currently displayed on any station's wheel slot is never overwritten.
-constexpr size_t kMaxCoverTextures = 16;
+constexpr size_t kMaxCoverTextures = 32;
 struct CoverTex {
     uint64_t hash = 0;
     uintptr_t buf = 0;
@@ -137,7 +138,8 @@ struct CoverTex {
 };
 std::vector<CoverTex> g_covers;
 uint64_t g_cover_clock = 0;
-ULONGLONG g_last_art_swap_ms = 0;
+uint64_t g_cover_key_seq = 0;
+ULONGLONG g_last_art_create_ms = 0;
 
 // ---- Helpers ----
 void copy_utf8_trunc(char* dst, size_t dst_cap, const std::string& src) {
@@ -462,8 +464,11 @@ bool publish_station_icon(uintptr_t image, int idx) {
     st.view_record = record;
     st.shown_tex = tex;
     st.icon_entry.store(entry_page, std::memory_order_release);
-    Logger::write("icon: station[%d] '%s' published (slot 0x%x, tex 0x%llX)",
-                  idx, st.name_buf, slot_idx, static_cast<unsigned long long>(tex));
+    Logger::write("icon: station[%d] '%s' published (slot 0x%x, tex 0x%llX, view 0x%llX, rec 0x%llX)",
+                  idx, st.name_buf, slot_idx,
+                  static_cast<unsigned long long>(tex),
+                  static_cast<unsigned long long>(view),
+                  static_cast<unsigned long long>(record));
     return true;
 }
 
@@ -493,18 +498,25 @@ bool cover_tex_in_use(uintptr_t tex, int station_count) {
     return false;
 }
 
-uintptr_t acquire_cover_texture(uintptr_t image, uint64_t hash, const std::vector<uint8_t>& px,
-                                uint64_t owner_key, int station_count) {
-    ++g_cover_clock;
-    // 1. Reuse cached cover texture if already present
+uintptr_t find_cached_cover_texture(uint64_t hash) {
     for (auto& c : g_covers) {
         if (c.tex && c.hash == hash) {
-            c.last_used = g_cover_clock;
+            c.last_used = ++g_cover_clock;
             return c.tex;
         }
     }
+    return 0;
+}
 
-    // 2. Pick an empty slot, grow up to kMaxCoverTextures, or evict LRU not currently displayed
+uintptr_t acquire_cover_texture(uintptr_t image, uint64_t hash, const std::vector<uint8_t>& px,
+                                int station_count, bool& out_created_new) {
+    out_created_new = false;
+    if (uintptr_t cached = find_cached_cover_texture(hash)) {
+        return cached;
+    }
+
+    ++g_cover_clock;
+    // Pick an empty slot, grow up to kMaxCoverTextures, or evict LRU not currently displayed
     size_t slot = SIZE_MAX;
     for (size_t i = 0; i < g_covers.size(); ++i) {
         if (g_covers[i].tex == 0) { slot = i; break; }
@@ -531,18 +543,24 @@ uintptr_t acquire_cover_texture(uintptr_t image, uint64_t hash, const std::vecto
     c.hash = 0;
     c.tex = 0;
     std::memcpy(reinterpret_cast<void*>(c.buf), px.data(), kIconBytes);
-    uintptr_t tex = create_icon_texture(image, c.buf, owner_key);
-    if (!tex || !tex_view_record(tex)) return 0;
+    uint64_t unique_owner = kCoverKeyBase + (++g_cover_key_seq);
+    uintptr_t tex = create_icon_texture(image, c.buf, unique_owner);
+    if (!tex || !tex_view_record(tex)) {
+        Logger::write("icon: cover tex_create failed (hash %016llX, slot %zu)",
+                      static_cast<unsigned long long>(hash), slot);
+        return 0;
+    }
 
     c.hash = hash;
     c.tex = tex;
     c.last_used = g_cover_clock;
+    out_created_new = true;
     return tex;
 }
 
 void update_station_covers_locked(uintptr_t image, int n) {
     ULONGLONG now_ms = GetTickCount64();
-    if (g_last_art_swap_ms && (now_ms - g_last_art_swap_ms) < 200) return;
+    bool created_this_tick = false;
 
     for (int i = 0; i < n; ++i) {
         auto& st = g_st[i];
@@ -562,6 +580,15 @@ void update_station_covers_locked(uintptr_t image, int n) {
         {
             std::lock_guard<std::mutex> alk(g_art_mu);
             if (!st.art_dirty) continue;
+            // If this requires creating a brand-new GPU texture and we are still in cooldown,
+            // leave art_dirty=true (keep pixels) for the next tick instead of blocking cheap reverts/cache hits.
+            bool needs_create = st.want_has_art &&
+                                (st.want_art_pixels.size() == kIconBytes) &&
+                                !(st.shown_has_art && st.want_art_hash == st.shown_art_hash) &&
+                                (find_cached_cover_texture(st.want_art_hash) == 0);
+            if (needs_create && (created_this_tick || (g_last_art_create_ms && (now_ms - g_last_art_create_ms) < 200))) {
+                continue;
+            }
             st.art_dirty = false;
             has_art = st.want_has_art;
             art_hash = st.want_art_hash;
@@ -575,8 +602,9 @@ void update_station_covers_locked(uintptr_t image, int n) {
 
         uintptr_t target_tex = st.icon_tex;
         uintptr_t target_rec = st.icon_record;
+        bool created_new = false;
         if (has_art && pixels.size() == kIconBytes) {
-            uintptr_t ctex = acquire_cover_texture(image, art_hash, pixels, st.icon_key, n);
+            uintptr_t ctex = acquire_cover_texture(image, art_hash, pixels, n, created_new);
             if (ctex) {
                 uintptr_t crec = tex_view_record(ctex);
                 if (crec) {
@@ -587,18 +615,40 @@ void update_station_covers_locked(uintptr_t image, int n) {
         }
 
         uintptr_t view = rq(st.icon_tex + 0x28);
+        uintptr_t prev_rec = st.view_record;
         uintptr_t now_rec = steer_view_record(view, st.view_record, target_rec);
         st.view_record = now_rec;
         if (now_rec != 0) {
             st.shown_tex = target_tex;
             st.shown_has_art = (target_tex != st.icon_tex);
             st.shown_art_hash = st.shown_has_art ? art_hash : 0;
-            g_last_art_swap_ms = now_ms;
+            if (st.shown_has_art) {
+                Logger::write("icon: station[%d] '%s' -> cover %016llX (%s, tex 0x%llX, view 0x%llX, rec 0x%llX->0x%llX)",
+                              i, st.name_buf,
+                              static_cast<unsigned long long>(art_hash),
+                              created_new ? "new" : "cached",
+                              static_cast<unsigned long long>(target_tex),
+                              static_cast<unsigned long long>(view),
+                              static_cast<unsigned long long>(prev_rec),
+                              static_cast<unsigned long long>(now_rec));
+            } else {
+                Logger::write("icon: station[%d] '%s' -> base logo (view 0x%llX, rec 0x%llX->0x%llX)",
+                              i, st.name_buf,
+                              static_cast<unsigned long long>(view),
+                              static_cast<unsigned long long>(prev_rec),
+                              static_cast<unsigned long long>(now_rec));
+            }
+            if (created_new) {
+                g_last_art_create_ms = now_ms;
+                created_this_tick = true;
+            }
         } else {
-            Logger::write("icon: station[%d] view changed under us; stopped cover swaps", i);
+            Logger::write("icon: station[%d] view changed under us (view 0x%llX, expected 0x%llX, actual 0x%llX); stopped cover swaps",
+                          i,
+                          static_cast<unsigned long long>(view),
+                          static_cast<unsigned long long>(prev_rec),
+                          static_cast<unsigned long long>(view ? rq(view + 0x18) : 0));
         }
-        // Limit to one texture creation/swap per keep_icons tick to avoid frame hitches
-        break;
     }
 }
 
@@ -1023,7 +1073,7 @@ void keep_icons(uintptr_t image) {
         if (published_now > 0) {
             uintptr_t r = radio_object(image);
             if (r) set_changed(r);
-            g_last_art_swap_ms = GetTickCount64(); // let base icons render first before swapping covers
+            g_last_art_create_ms = GetTickCount64(); // let base icons render first before creating covers
         }
         if (all_done) g_icons_all_published = true;
         return;
@@ -1070,13 +1120,19 @@ int detect_active_station(uintptr_t image, bool* out_in_car_playing) {
         return idx;
     }
 
-    // 2. Fallback: a world radio / speaker / headphones actively generating audio within the last ~0.5s (~94 mixer ticks)
+    // If the player is inside a vehicle with a valid radio emitter and the car radio is OFF or
+    // tuned to a vanilla station, stop immediately instead of letting stale mixer ticks ghost a station.
+    if (rq(r + O_PLAYER_VEH) != 0 && player_emitter(image, r) != 0) {
+        return -1;
+    }
+
+    // 2. Fallback: a world radio / speaker / headphones actively generating audio within the last ~0.25s (~48 mixer ticks)
     uintptr_t audio = rq(image + G_AUDIO_ENGINE);
     if (!audio) return -1;
     uint32_t now_tick = rd(audio + AUDIO_TICK_OFF);
     int n = g_station_count.load(std::memory_order_acquire);
     int best = -1;
-    uint32_t best_age = 96;
+    uint32_t best_age = 48;
     for (int i = 0; i < n; ++i) {
         uint32_t t = g_st[i].last_audio_tick.load(std::memory_order_relaxed);
         if (t == 0) continue;
