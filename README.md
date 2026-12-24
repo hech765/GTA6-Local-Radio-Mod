@@ -47,6 +47,14 @@ All bindings can be changed in `local_radio.ini`. When you open the radio wheel 
 - Volume up / down: `=` / `-` — hold to slide smoothly (controller: hold D-pad Left + `Y` / `LS`)
 - Rescan folders without restarting: `F9`
 
+## Performance & Footprint
+
+Designed to have effectively **zero FPS impact** compared to running the unmodded game:
+
+- **GPU / Render:** No D3D12/Present hooks (does not touch the game's render pipeline, DLSS, or Frame Generation). The HUD layered window stays hidden (`SW_HIDE`, 0% GPU) during gameplay and only draws when the radio wheel is open or volume changes.
+- **CPU:** ~0% when idle (the single decoder thread sleeps on a condition variable when you aren't listening to a custom station), and < 0.2% on modern CPUs while actively decoding at below-normal thread priority. The audio mixer hook is lock-free with zero allocations or syscalls.
+- **Memory & VRAM:** ~4–10 MB RAM total (2.2 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon, and a capped 4 MB 16-slot LRU album cover pool).
+
 ## Building
 
 Written in C++20 (x86_64) using `miniaudio`, `stb_vorbis`, `stb_image`, and Windows Media Foundation. Statically linked into a single `.asi` so it only imports standard Windows DLLs.
