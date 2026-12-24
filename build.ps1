@@ -35,6 +35,8 @@ $cppSources = @(
     "src\audio_decoder.cpp",
     "src\input.cpp",
     "src\hud_overlay.cpp",
+    "src\http_client.cpp",
+    "src\sabrina_sync.cpp",
     "src\station_manager.cpp"
 ) | ForEach-Object { Join-Path $root $_ }
 
@@ -60,7 +62,7 @@ if (-not $SkipTests) {
     & $gpp -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type `
         -static -static-libgcc -static-libstdc++ `
         $libsObj $cppSources $testSrc `
-        -lpsapi -lole32 -luuid -lmfuuid -lgdiplus -lgdi32 `
+        -lpsapi -lole32 -luuid -lmfuuid -lgdiplus -lgdi32 -lws2_32 `
         -o $testExe
     if ($LASTEXITCODE -ne 0) { throw "Failed to build test_core.exe" }
     & $testExe

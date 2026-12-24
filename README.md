@@ -13,7 +13,7 @@ Downloads:
 
 Each subfolder you put inside `stations/` becomes its own station on the radio wheel (up to 32 stations). Audio is fed into the game's WavePlayer mixer at 48 kHz stereo, so it comes from car speakers, muffles behind doors, fades with distance, and uses the normal radio volume setting.
 
-Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Completely offline, no extra DLLs or external tools needed, and the decoder thread sleeps when you aren't tuned to a custom station.
+Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Optionally syncs tracks directly from **Spotify**, **Apple Music**, **YouTube Music**, and **Tidal** links via `links.txt` + [Sabrina Listens](https://github.com/hech765/sabrina-listens). Local-only stations stay completely offline with zero network overhead, no extra DLLs, and the decoder thread sleeps when you aren't tuned to a custom station.
 
 ## Compatibility & Supported Runners
 
@@ -39,6 +39,7 @@ stations/
   Synthwave FM/
     icon.png        (optional)
     station.ini     (optional: name=, shuffle=, volume=)
+    links.txt       (optional: Spotify / Apple Music / YouTube Music / Tidal URLs)
     track1.mp3
     track2.flac
   Hip-Hop/
@@ -51,6 +52,35 @@ If your music is already somewhere else on disk, run the game once so `local_rad
 
 ### Manual
 Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` folder (or `plugins/` if you use VISE). Create a `stations/` folder next to it and add your station subfolders.
+
+## Streaming Links (Spotify, Apple Music, YouTube Music & Tidal)
+
+You can populate any station from streaming track, album, or playlist links by dropping a `links.txt` file inside `stations/<StationName>/` (one URL per line; blank lines and `#` comments are ignored):
+
+```text
+# stations/Vice Vibes/links.txt
+https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM
+https://music.apple.com/us/album/example/123456789
+https://music.youtube.com/playlist?list=RDCLAK5uy_example
+https://tidal.com/browse/playlist/example-id
+```
+
+- **Backend:** Powered by [Sabrina Listens](https://github.com/hech765/sabrina-listens) (run locally at `http://127.0.0.1:8000` or point `backend_url` at your hosted HTTPS instance).
+- **Stream-first playback:** Stations with `links.txt` appear on the radio wheel immediately (displaying `Syncing stream...` until the first track arrives). Tracks download in small batches into `stations/<StationName>/stream_cache/` so playback starts as soon as the first song lands, and `.sabrina_synced.tsv` caches synced tracks so they play offline on future launches without re-downloading.
+- **Zero overhead when unused:** If no station has a `links.txt` (or `enabled = false`), no background sync thread is started and `winhttp.dll` is never loaded.
+- **Configuration (`local_radio.ini`):**
+
+```ini
+[streaming]
+enabled = true
+backend_url = http://127.0.0.1:8000
+format = mp3          # mp3, flac, m4a, aac, original
+quality = 320         # 320, 256, or 192 (for mp3)
+max_tracks_per_link = 50
+session_id =          # optional X-Chords-Session (auto-generated if empty)
+```
+
+Press `F9` in-game after editing `links.txt` to trigger a live resync without restarting.
 
 ## Controls
 
