@@ -40,7 +40,7 @@ Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` fold
 
 ## Controls
 
-All bindings can be changed in `local_radio.ini`. When you open the radio wheel on a custom station (or adjust volume), a compact native-style volume bar and controls HUD appears in the bottom-right (`show_hud = true`).
+All bindings can be changed in `local_radio.ini`. When you open the radio wheel on a custom station (or adjust volume), a compact native-style volume bar and controls HUD appears in the bottom-left (`show_hud = true`).
 
 - Next / previous song: `End` / `Home` (controller: hold D-pad Left + `B` / `X`)
 - Play / pause: `Pause` (controller: hold D-pad Left + `RS`)

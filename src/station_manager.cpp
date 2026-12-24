@@ -489,7 +489,8 @@ void StationManager::control_loop() {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (hud_idx < static_cast<int>(stations_.size())) {
                     const auto& st = stations_[hud_idx];
-                    hsnap.custom_active = true;
+                    hsnap.custom_active = (detected >= 0);
+                    hsnap.radio_off = (detected < 0);
                     hsnap.wheel_open = wheel_open && (tuned_idx >= 0 || detected >= 0);
                     hsnap.paused = st.paused;
                     hsnap.volume = std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
@@ -497,6 +498,7 @@ void StationManager::control_loop() {
                 }
             } else {
                 hsnap.custom_active = false;
+                hsnap.radio_off = false;
                 hsnap.wheel_open = false;
             }
             hud_.update(hsnap);

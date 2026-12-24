@@ -243,25 +243,18 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     const float pad = 14.0f * sc;
     const float W = static_cast<float>(card_w);
     const float H = static_cast<float>(card_h);
-    const float rad = 4.0f * sc;
+    const float rad = 2.0f * sc;
 
-    // 1. Dark translucent obsidian-indigo card body
-    SolidBrush bg_br(Color(218, 15, 14, 24));
+    // 1. Matte dark translucent card matching GTA VI's native vehicle info card (BRAVADO panel)
+    SolidBrush bg_br(Color(216, 20, 20, 24));
     fill_rounded_rect(g, bg_br, 0.5f, 0.5f, W - 1.0f, H - 1.0f, rad);
 
-    // Subtle outer hairline border
-    Pen border_pen(Color(42, 255, 255, 255), 1.0f);
+    // Subtle crisp border
+    Pen border_pen(Color(34, 255, 255, 255), 1.0f);
     draw_rounded_rect(g, border_pen, 0.5f, 0.5f, W - 1.0f, H - 1.0f, rad);
 
-    // 2. Signature GTA VI Vice neon gradient hairline along the top edge (2px)
-    float accent_h = std::max(2.0f, 2.2f * sc);
-    LinearGradientBrush accent_br(PointF(0, 0), PointF(W, 0),
-                                  Color(245, 255, 96, 172),   // Vice Pink
-                                  Color(245, 56, 224, 245));  // Miami Cyan
-    g.FillRectangle(&accent_br, 1.0f, 1.0f, W - 2.0f, accent_h);
-
-    // 3. Header row: Station name (+ PAUSED pill if paused) on left, Volume % on right
-    const float hdr_y = pad * 0.72f + accent_h;
+    // 2. Header row: Station name (+ PAUSED / OFF badge) on left, Volume % on right
+    const float hdr_y = pad * 0.78f;
     const float hdr_h = 20.0f * sc;
 
     int vol_pct = static_cast<int>(std::lround(std::clamp(s.volume, 0.0f, 2.0f) * 100.0f));
@@ -271,7 +264,7 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     StringFormat sf_right(StringFormat::GenericTypographic());
     sf_right.SetAlignment(StringAlignmentFar);
     sf_right.SetLineAlignment(StringAlignmentCenter);
-    SolidBrush pct_br(vol_pct == 0 ? Color(210, 170, 174, 192) : Color(250, 246, 248, 255));
+    SolidBrush pct_br(vol_pct == 0 ? Color(185, 165, 168, 178) : Color(250, 246, 246, 248));
     g.DrawString(pct_buf, -1, &f_pct, RectF(W - pad - 62.0f * sc, hdr_y, 62.0f * sc, hdr_h), &sf_right, &pct_br);
 
     std::wstring st_title = to_upper_wide(s.station_name.empty() ? "LOCAL RADIO" : s.station_name);
@@ -281,29 +274,32 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     sf_left.SetTrimming(StringTrimmingEllipsisCharacter);
     sf_left.SetFormatFlags(StringFormatFlagsNoWrap);
 
-    float title_max_w = W - pad * 2.0f - (s.paused ? 124.0f : 66.0f) * sc;
-    SolidBrush title_br(Color(248, 244, 246, 252));
+    const bool has_badge = s.paused || s.radio_off;
+    float title_max_w = W - pad * 2.0f - (has_badge ? 124.0f : 66.0f) * sc;
+    SolidBrush title_br(Color(250, 245, 245, 248));
     g.DrawString(st_title.c_str(), static_cast<INT>(st_title.size()), &f_header,
                  RectF(pad, hdr_y, std::max(40.0f, title_max_w), hdr_h), &sf_left, &title_br);
 
-    if (s.paused) {
+    if (has_badge) {
         RectF tbb{};
         g.MeasureString(st_title.c_str(), static_cast<INT>(st_title.size()), &f_header, PointF(0, 0), &sf_left, &tbb);
+        const wchar_t* btxt = s.radio_off ? L"OFF" : L"PAUSED";
+        int blen = s.radio_off ? 3 : 6;
         float px = pad + std::min(tbb.Width, title_max_w) + 8.0f * sc;
-        float pw = 50.0f * sc;
+        float pw = (s.radio_off ? 34.0f : 50.0f) * sc;
         float ph = 15.0f * sc;
         float py = hdr_y + (hdr_h - ph) * 0.5f;
-        SolidBrush pbg(Color(235, 242, 174, 52));
-        fill_rounded_rect(g, pbg, px, py, pw, ph, 3.0f * sc);
+        SolidBrush pbg(s.radio_off ? Color(210, 72, 72, 82) : Color(235, 238, 238, 242));
+        fill_rounded_rect(g, pbg, px, py, pw, ph, 2.5f * sc);
         StringFormat sfc(StringFormat::GenericTypographic());
         sfc.SetAlignment(StringAlignmentCenter);
         sfc.SetLineAlignment(StringAlignmentCenter);
-        SolidBrush pfg(Color(255, 20, 18, 26));
-        g.DrawString(L"PAUSED", 6, &f_badge, RectF(px, py + 0.5f, pw, ph), &sfc, &pfg);
+        SolidBrush pfg(s.radio_off ? Color(240, 230, 230, 236) : Color(255, 18, 18, 22));
+        g.DrawString(btxt, blen, &f_badge, RectF(px, py + 0.5f, pw, ph), &sfc, &pfg);
     }
 
-    // 4. Volume Slider Row: [Speaker] [ - ] [======|----] [ + ]
-    const float vol_y = hdr_y + hdr_h + 9.0f * sc;
+    // 3. Volume Slider Row: [Speaker] [ - ] [======|----] [ + ]
+    const float vol_y = hdr_y + hdr_h + 10.0f * sc;
     const float btn_h = 20.0f * sc;
     const float icon_sz = 18.0f * sc;
     draw_speaker_icon(g, pad, vol_y + (btn_h - icon_sz) * 0.5f, icon_sz, s.volume, 245);
@@ -318,47 +314,44 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     draw_prompt_badge(g, f_key, vdown_lbl, s.using_gamepad, vdown_x, vol_y, vdown_w, btn_h, 245);
     draw_prompt_badge(g, f_key, vup_lbl,   s.using_gamepad, vup_x,   vol_y, vup_w,   btn_h, 245);
 
-    // Track geometry between the two volume buttons
+    // Track matches GTA VI's native crisp monochrome slider under the radio wheel
     float tr_x = vdown_x + vdown_w + 9.0f * sc;
     float tr_w = (vup_x - 9.0f * sc) - tr_x;
-    float tr_h = std::max(6.0f, 7.0f * sc);
+    float tr_h = std::max(5.0f, 5.5f * sc);
     float tr_y = vol_y + (btn_h - tr_h) * 0.5f;
 
     if (tr_w > 24.0f) {
-        // Dark ink rim + recessed track
-        SolidBrush tr_bg(Color(235, 38, 37, 54));
-        fill_rounded_rect(g, tr_bg, tr_x, tr_y, tr_w, tr_h, tr_h * 0.5f);
+        SolidBrush tr_bg(Color(70, 255, 255, 255));
+        g.FillRectangle(&tr_bg, tr_x, tr_y, tr_w, tr_h);
 
-        // Scale bar 0..200% (100% sits right in the middle with a subtle unity tick)
+        // Scale bar 0..200% (100% sits cleanly at center with a subtle notch)
         float norm = std::clamp(s.volume / 2.0f, 0.0f, 1.0f);
         float fill_w = tr_w * norm;
-        if (fill_w > 1.5f) {
-            LinearGradientBrush fill_br(PointF(tr_x, tr_y), PointF(tr_x + tr_w, tr_y),
-                                        Color(250, 255, 102, 178),
-                                        Color(250, 62, 224, 246));
-            fill_rounded_rect(g, fill_br, tr_x, tr_y, fill_w, tr_h, tr_h * 0.5f);
+        if (fill_w > 1.0f) {
+            SolidBrush fill_br(Color(245, 244, 245, 248));
+            g.FillRectangle(&fill_br, tr_x, tr_y, fill_w, tr_h);
         }
 
-        // Subtle 100% reference notch
+        // Subtle 100% unity notch
         float mid_x = tr_x + tr_w * 0.5f;
-        Pen tick_pen(Color(115, 255, 255, 255), std::max(1.0f, 1.1f * sc));
-        g.DrawLine(&tick_pen, mid_x, tr_y - 2.0f * sc, mid_x, tr_y + tr_h + 2.0f * sc);
+        Pen tick_pen(Color(110, 255, 255, 255), std::max(1.0f, 1.1f * sc));
+        g.DrawLine(&tick_pen, mid_x, tr_y - 2.5f * sc, mid_x, tr_y + tr_h + 2.5f * sc);
 
-        // Crisp glowing playhead thumb
-        float knob_w = std::max(4.0f, 4.5f * sc);
-        float knob_h = tr_h + 6.0f * sc;
+        // Crisp white vertical playhead bar
+        float knob_w = std::max(3.5f, 4.0f * sc);
+        float knob_h = tr_h + 7.0f * sc;
         float knob_x = std::clamp(tr_x + fill_w - knob_w * 0.5f, tr_x - 1.0f, tr_x + tr_w - knob_w + 1.0f);
-        float knob_y = tr_y - 3.0f * sc;
-        SolidBrush knob_rim(Color(240, 14, 14, 22));
-        fill_rounded_rect(g, knob_rim, knob_x - 1.0f, knob_y - 1.0f, knob_w + 2.0f, knob_h + 2.0f, 2.5f * sc);
-        SolidBrush knob_br(Color(255, 252, 253, 255));
-        fill_rounded_rect(g, knob_br, knob_x, knob_y, knob_w, knob_h, 2.0f * sc);
+        float knob_y = tr_y - 3.5f * sc;
+        SolidBrush knob_rim(Color(230, 16, 16, 20));
+        g.FillRectangle(&knob_rim, knob_x - 1.0f, knob_y - 1.0f, knob_w + 2.0f, knob_h + 2.0f);
+        SolidBrush knob_br(Color(255, 255, 255, 255));
+        g.FillRectangle(&knob_br, knob_x, knob_y, knob_w, knob_h);
     }
 
-    // 5. Radio Wheel Controls Strip (only when radio wheel is open)
+    // 4. Radio Wheel Controls Strip (only when radio wheel is open)
     if (show_controls_row) {
         float div_y = vol_y + btn_h + 10.0f * sc;
-        Pen div_pen(Color(34, 255, 255, 255), 1.0f);
+        Pen div_pen(Color(42, 255, 255, 255), 1.0f);
         g.DrawLine(&div_pen, pad, div_y, W - pad, div_y);
 
         float row_y = div_y + 9.0f * sc;
@@ -368,19 +361,19 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
         auto draw_hint = [&](const std::wstring& k1, const std::wstring& k2, const std::wstring& caption) {
             if (!k1.empty()) {
                 float w1 = measure_prompt_width(g, f_key, k1, s.using_gamepad, row_h);
-                draw_prompt_badge(g, f_key, k1, s.using_gamepad, cur_x, row_y, w1, row_h, 240);
+                draw_prompt_badge(g, f_key, k1, s.using_gamepad, cur_x, row_y, w1, row_h, 245);
                 cur_x += w1 + 4.0f * sc;
             }
             if (!k2.empty()) {
                 float w2 = measure_prompt_width(g, f_key, k2, s.using_gamepad, row_h);
-                draw_prompt_badge(g, f_key, k2, s.using_gamepad, cur_x, row_y, w2, row_h, 240);
+                draw_prompt_badge(g, f_key, k2, s.using_gamepad, cur_x, row_y, w2, row_h, 245);
                 cur_x += w2 + 6.0f * sc;
             } else if (!k1.empty()) {
                 cur_x += 2.0f * sc;
             }
             RectF lbb{};
             g.MeasureString(caption.c_str(), static_cast<INT>(caption.size()), &f_label, PointF(0, 0), &sf_left, &lbb);
-            SolidBrush lbr(Color(224, 212, 216, 232));
+            SolidBrush lbr(Color(232, 224, 226, 232));
             g.DrawString(caption.c_str(), static_cast<INT>(caption.size()), &f_label,
                          RectF(cur_x, row_y, lbb.Width + 4.0f, row_h), &sf_left, &lbr);
             cur_x += lbb.Width + 16.0f * sc;
@@ -395,10 +388,10 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
         }
     }
 
-    // Anchor cleanly at bottom-right safe area of the game window
-    int margin_r = static_cast<int>(std::lround(gw * 0.026f));
-    int margin_b = static_cast<int>(std::lround(gh * 0.052f));
-    POINT dst_pt = { game_screen_rc.right - margin_r - card_w, game_screen_rc.bottom - margin_b - card_h };
+    // Anchor cleanly at bottom-left safe zone (symmetrical with GTA VI's bottom-right vehicle card)
+    int margin_l = static_cast<int>(std::lround(gw * 0.026f));
+    int margin_b = static_cast<int>(std::lround(gh * 0.046f));
+    POINT dst_pt = { game_screen_rc.left + margin_l, game_screen_rc.bottom - margin_b - card_h };
     SIZE dst_sz = { card_w, card_h };
     POINT src_pt = { 0, 0 };
 
@@ -488,6 +481,7 @@ void HudOverlay::ui_thread_main() {
     float last_rendered_vol = -1.0f;
     bool last_rendered_controls = false;
     bool last_rendered_paused = false;
+    bool last_rendered_off = false;
     bool last_rendered_pad = false;
     std::string last_rendered_name;
     RECT last_game_rc{};
@@ -554,6 +548,7 @@ void HudOverlay::ui_thread_main() {
                      (std::fabs(s.volume - last_rendered_vol) > 0.001f) ||
                      (show_controls != last_rendered_controls) ||
                      (s.paused != last_rendered_paused) ||
+                     (s.radio_off != last_rendered_off) ||
                      (s.using_gamepad != last_rendered_pad) ||
                      (s.station_name != last_rendered_name) ||
                      (std::memcmp(&screen_rc, &last_game_rc, sizeof(RECT)) != 0);
@@ -564,6 +559,7 @@ void HudOverlay::ui_thread_main() {
             last_rendered_vol = s.volume;
             last_rendered_controls = show_controls;
             last_rendered_paused = s.paused;
+            last_rendered_off = s.radio_off;
             last_rendered_pad = s.using_gamepad;
             last_rendered_name = s.station_name;
             last_game_rc = screen_rc;

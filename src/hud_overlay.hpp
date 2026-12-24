@@ -12,6 +12,7 @@ struct HudSnapshot {
     bool enabled = true;
     bool wheel_open = false;          // Radio wheel currently open on one of our custom stations
     bool custom_active = false;       // Player is currently tuned to a custom station
+    bool radio_off = false;           // Highlighted on wheel while car radio is currently OFF
     bool paused = false;
     bool using_gamepad = false;
     float volume = 1.0f;              // Effective station volume (0.0 .. 2.0+)
