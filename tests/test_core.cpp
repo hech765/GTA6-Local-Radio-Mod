@@ -455,11 +455,25 @@ void test_links_and_platform_classification() {
     assert(lr::classify_stream_url("https://www.tidal.com/browse/album/87654321") == LinkPlatform::Tidal);
     assert(lr::classify_stream_url("https://listen.tidal.com/playlist/abc-def-123") == LinkPlatform::Tidal);
 
+    // Deezer
+    assert(lr::classify_stream_url("https://deezer.com/track/3135556") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("https://www.deezer.com/album/302127") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("https://www.deezer.com/us/playlist/908622995") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("https://deezer.com/en/track/3135556?utm_source=copy") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("https://deezer.page.link/abc123XYZ") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("https://link.deezer.com/s/30aBcDeFgHiJ") == LinkPlatform::Deezer);
+    assert(lr::classify_stream_url("HTTPS://WWW.DEEZER.COM/fr/album/302127") == LinkPlatform::Deezer);
+    assert(std::strcmp(lr::platform_name(LinkPlatform::Deezer), "deezer") == 0);
+
     // Unsupported / invalid
     assert(lr::classify_stream_url("") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("   ") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("https://open.spotify.com/") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("https://open.spotify.com") == LinkPlatform::Unknown);
+    assert(lr::classify_stream_url("https://www.deezer.com/") == LinkPlatform::Unknown);
+    assert(lr::classify_stream_url("https://deezer.com") == LinkPlatform::Unknown);
+    assert(lr::classify_stream_url("https://deezer.page.link/") == LinkPlatform::Unknown);
+    assert(lr::classify_stream_url("https://link.deezer.com/") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("https://example.com/track/123") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("https://soundcloud.com/artist/track") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("ftp://open.spotify.com/track/123") == LinkPlatform::Unknown);
@@ -515,17 +529,21 @@ void test_links_and_platform_classification() {
           << "https://music.youtube.com/watch?v=abc123\n"
           << "https://youtu.be/xyz789\n"
           << "https://listen.tidal.com/playlist/my-pl\n"
+          << "https://www.deezer.com/us/playlist/908622995\n"
+          << "https://www.deezer.com/\n"
+          << "https://www.deezer.com/us/playlist/908622995\n"
           << "https://music.apple.com/us/album/test/12345\n";
     }
 
     assert(lr::station_has_stream_links(tmp_dir));
     auto parsed = lr::parse_links_file(links_path);
-    assert(parsed.size() == 5);
+    assert(parsed.size() == 6);
     assert(parsed[0].platform == LinkPlatform::Spotify && parsed[0].url == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
     assert(parsed[1].platform == LinkPlatform::AppleMusic && parsed[1].url == "https://music.apple.com/us/album/test/12345");
     assert(parsed[2].platform == LinkPlatform::YouTubeMusic && parsed[2].url == "https://music.youtube.com/watch?v=abc123");
     assert(parsed[3].platform == LinkPlatform::YouTube && parsed[3].url == "https://youtu.be/xyz789");
     assert(parsed[4].platform == LinkPlatform::Tidal && parsed[4].url == "https://listen.tidal.com/playlist/my-pl");
+    assert(parsed[5].platform == LinkPlatform::Deezer && parsed[5].url == "https://www.deezer.com/us/playlist/908622995");
 
     std::filesystem::remove_all(tmp_dir, ec);
     std::printf("[PASS] links.txt parsing, platform classification, quality & session helpers\n");

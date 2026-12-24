@@ -191,6 +191,7 @@ const char* platform_name(LinkPlatform p) {
         case LinkPlatform::YouTubeMusic: return "youtube_music";
         case LinkPlatform::YouTube:      return "youtube";
         case LinkPlatform::Tidal:        return "tidal";
+        case LinkPlatform::Deezer:       return "deezer";
         default:                         return "unknown";
     }
 }
@@ -221,6 +222,10 @@ LinkPlatform classify_stream_url(const std::string& raw_url) {
     }
     if (host == "tidal.com" || host == "www.tidal.com" || host == "listen.tidal.com") {
         return LinkPlatform::Tidal;
+    }
+    if (host == "deezer.com" || host == "www.deezer.com" ||
+        host == "deezer.page.link" || host == "link.deezer.com") {
+        return LinkPlatform::Deezer;
     }
     return LinkPlatform::Unknown;
 }

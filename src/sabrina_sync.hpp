@@ -21,6 +21,7 @@ enum class LinkPlatform {
     YouTubeMusic,
     YouTube,
     Tidal,
+    Deezer,
 };
 
 struct StreamLink {
@@ -55,10 +56,11 @@ using TrackReadyCallback = std::function<void(int station_idx, const std::filesy
 
 const char* platform_name(LinkPlatform p);
 
-// Classify a music URL into Spotify, Apple Music, YouTube Music, YouTube, Tidal, or Unknown.
+// Classify a music URL into Spotify, Apple Music, YouTube Music, YouTube, Tidal, Deezer, or Unknown.
 // Accepts http(s) URLs for open.spotify.com, play.spotify.com, spotify.link, music.apple.com,
 // music.youtube.com, youtube.com, www.youtube.com, m.youtube.com, youtu.be,
-// tidal.com, www.tidal.com, listen.tidal.com, as well as spotify:<type>:<id> URIs.
+// tidal.com, www.tidal.com, listen.tidal.com, deezer.com, www.deezer.com,
+// deezer.page.link, link.deezer.com, as well as spotify:<type>:<id> URIs.
 LinkPlatform classify_stream_url(const std::string& url);
 
 // Parse a station's links.txt (one URL per line; ignores blank lines, '#' / ';' comments,

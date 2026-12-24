@@ -48,6 +48,7 @@ struct StationData {
     std::string name;
     std::filesystem::path dir;
     bool shuffle = true;
+    bool radio_clock = true;
     float volume = 1.0f;
     bool has_stream_links = false;
 
