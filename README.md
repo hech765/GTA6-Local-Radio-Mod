@@ -32,7 +32,8 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 ### Installer
 1. Close the game.
 2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `larp-launcher.exe`, `lmb.toml`, etc. is).
-3. Put your music into subfolders inside the `stations/` folder it opens:
+3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs `yt-dlp.exe`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal links immediately. (You can also open or create more streaming stations anytime via `[2] Open / Edit links.txt` in the installer.)
+4. Or drop local music files into subfolders inside `stations/` (via `[3] Open Stations Folder`):
 
 ```text
 stations/
@@ -46,7 +47,7 @@ stations/
     song.m4a
 ```
 
-4. Launch the game and open the radio wheel.
+5. Launch the game and open the radio wheel.
 
 If your music is already somewhere else on disk, run the game once so `local_radio.ini` gets created next to `local_radio.asi`, then change `stations_dir` to that folder path.
 
