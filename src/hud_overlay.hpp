@@ -20,6 +20,11 @@ struct HudSnapshot {
     float hud_y = 0.285f;             // Top edge right under the radio wheel song lines (fraction of height)
     std::string station_name;
 
+    // Live track playback progress (shown above volume bar when radio wheel is open)
+    bool has_track = false;
+    double elapsed_sec = 0.0;
+    double duration_sec = 0.0;
+
     // Displayed key labels (derived from local_radio.ini bindings)
     std::string key_vol_down = "-";
     std::string key_vol_up   = "+";

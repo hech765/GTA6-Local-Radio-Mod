@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cwctype>
 #include <fstream>
 #include <random>
 
@@ -18,6 +20,15 @@ bool parse_bool(const IniMap& ini, const std::string& key, bool def) {
     return def;
 }
 
+int parse_int(const IniMap& ini, const std::string& key, int def, int lo, int hi) {
+    auto it = ini.find(key);
+    if (it == ini.end()) return def;
+    char* end = nullptr;
+    long v = std::strtol(it->second.c_str(), &end, 10);
+    if (end == it->second.c_str()) return def;
+    return std::clamp(static_cast<int>(v), lo, hi);
+}
+
 float parse_float(const IniMap& ini, const std::string& key, float def, float lo, float hi) {
     auto it = ini.find(key);
     if (it == ini.end()) return def;
@@ -30,6 +41,108 @@ float parse_float(const IniMap& ini, const std::string& key, float def, float lo
 std::string parse_str(const IniMap& ini, const std::string& key, const std::string& def) {
     auto it = ini.find(key);
     return (it != ini.end() && !it->second.empty()) ? it->second : def;
+}
+
+bool paths_equal_ci(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::wstring wa = a.lexically_normal().wstring();
+    std::wstring wb = b.lexically_normal().wstring();
+    if (wa.size() != wb.size()) return false;
+    for (size_t i = 0; i < wa.size(); ++i) {
+        if (std::towlower(wa[i]) != std::towlower(wb[i])) return false;
+    }
+    return true;
+}
+
+void persist_session_id(const std::filesystem::path& ini_path,
+                        const std::string& session_id,
+                        bool create_section_if_missing) {
+    std::ifstream in(ini_path);
+    if (!in) return;
+
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+    in.close();
+
+    bool in_streaming = false;
+    bool found_streaming = false;
+    bool replaced = false;
+    size_t streaming_end_idx = lines.size();
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string view = lines[i];
+        if (i == 0 && view.size() >= 3 &&
+            static_cast<unsigned char>(view[0]) == 0xEF &&
+            static_cast<unsigned char>(view[1]) == 0xBB &&
+            static_cast<unsigned char>(view[2]) == 0xBF) {
+            view.erase(0, 3);
+        }
+        std::string t = trim(view);
+        if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+        if (t.front() == '[' && t.back() == ']') {
+            if (in_streaming) {
+                streaming_end_idx = i;
+                in_streaming = false;
+            }
+            std::string sec = to_lower_ascii(trim(t.substr(1, t.size() - 2)));
+            if (sec == "streaming") {
+                in_streaming = true;
+                found_streaming = true;
+            }
+            continue;
+        }
+        if (in_streaming) {
+            size_t eq = t.find('=');
+            if (eq != std::string::npos) {
+                std::string k = to_lower_ascii(trim(t.substr(0, eq)));
+                if (k == "session_id") {
+                    lines[i] = "session_id = " + session_id;
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!replaced) {
+        if (found_streaming) {
+            while (streaming_end_idx > 0 && trim(lines[streaming_end_idx - 1]).empty()) {
+                --streaming_end_idx;
+            }
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(streaming_end_idx),
+                         "session_id = " + session_id);
+        } else if (create_section_if_missing) {
+            if (!lines.empty() && !trim(lines.back()).empty()) lines.emplace_back();
+            lines.emplace_back("[streaming]");
+            lines.emplace_back("session_id = " + session_id);
+        } else {
+            return;
+        }
+    }
+
+    auto tmp_path = ini_path;
+    tmp_path += L".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::trunc);
+        if (!out) return;
+        for (const auto& l : lines) {
+            out << l << "\n";
+        }
+        if (!out.good()) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return;
+        }
+    }
+
+    if (!MoveFileExW(tmp_path.c_str(), ini_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+    }
 }
 
 } // namespace
@@ -50,7 +163,8 @@ void StationManager::ensure_default_files() {
               << "# Each subfolder inside 'stations' becomes its own radio station on the wheel.\n"
               << "# Optional per-station files inside each subfolder:\n"
               << "#   icon.png (or logo.png) -> custom 256x256 wheel icon\n"
-              << "#   station.ini            -> override name=, shuffle=, volume=\n\n"
+              << "#   station.ini            -> override name=, shuffle=, volume=, radio_clock=, pause_with_radio=\n"
+              << "#   links.txt              -> optional Spotify/Apple Music/YouTube Music/Deezer/Tidal URLs\n\n"
               << "[general]\n"
               << "stations_dir = stations\n"
               << "shuffle = true\n"
@@ -71,7 +185,26 @@ void StationManager::ensure_default_files() {
               << "vol_up_key = =\n"
               << "vol_down_key = -\n"
               << "rescan_key = F9\n"
-              << "controller_wheel_skip = true\n";
+              << "controller_wheel_skip = true\n\n"
+              << "[streaming]\n"
+              << "# Sync Spotify, Apple Music, YouTube Music, YouTube, Deezer, and Tidal links\n"
+              << "# Put one track, album, or playlist URL per line in stations\\<StationName>\\links.txt\n"
+              << "enabled = true\n"
+              << "# Sync mode:\n"
+              << "#   auto    = use Sabrina Listens backend if running, else built-in Direct Zero-Server mode (default)\n"
+              << "#   direct  = always use built-in Direct Zero-Server mode (uses tools\\yt-dlp.exe, no server needed)\n"
+              << "#   sabrina = only use Sabrina Listens backend at backend_url\n"
+              << "mode = auto\n"
+              << "# Optional path to yt-dlp.exe (leave blank to auto-detect tools\\yt-dlp.exe, yt-dlp.exe, or PATH)\n"
+              << "ytdlp_path = \n"
+              << "backend_url = http://127.0.0.1:8000\n"
+              << "# Supported formats (Sabrina backend): mp3, flac, m4a, aac, original\n"
+              << "format = mp3\n"
+              << "# Bitrate for mp3 (Sabrina backend): 320, 256, or 192\n"
+              << "quality = 320\n"
+              << "max_tracks_per_link = 50\n"
+              << "# Optional X-Chords-Session (8-64 chars of A-Za-z0-9_-); auto-generated if empty\n"
+              << "session_id = \n";
         }
     }
 
@@ -82,6 +215,7 @@ void StationManager::ensure_default_files() {
         std::ofstream readme(sample / "PUT_MUSIC_HERE.txt");
         if (readme) {
             readme << "Drop your local audio files (.mp3, .flac, .wav, .ogg, .m4a, .aac, .opus, .wma) here.\n"
+                   << "Or create a 'links.txt' with Spotify / Apple Music / YouTube Music / Deezer / Tidal URLs (one per line).\n"
                    << "Create additional subfolders under 'stations\\' for more stations on the radio wheel!\n"
                    << "Optional: place a square 'icon.png' and/or 'station.ini' in each station folder.\n";
         }
@@ -95,6 +229,9 @@ void StationManager::load_config() {
     cfg_.stations_dir = p.is_absolute() ? p : (base_dir_ / p);
     cfg_.shuffle = parse_bool(ini, "general.shuffle", true);
     cfg_.radio_clock = parse_bool(ini, "general.radio_clock", true);
+    if (ini.find("general.pause_with_radio") != ini.end()) {
+        cfg_.radio_clock = !parse_bool(ini, "general.pause_with_radio", !cfg_.radio_clock);
+    }
     cfg_.remember_position = parse_bool(ini, "general.remember_position", true);
     cfg_.album_art = parse_bool(ini, "general.album_art", true);
     cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
@@ -111,6 +248,16 @@ void StationManager::load_config() {
     cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
     cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
     cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", true);
+
+    cfg_.streaming.enabled = parse_bool(ini, "streaming.enabled", true);
+    cfg_.streaming.mode = to_lower_ascii(parse_str(ini, "streaming.mode", "auto"));
+    cfg_.streaming.ytdlp_path = parse_str(ini, "streaming.ytdlp_path", "");
+    cfg_.streaming.mod_dir = base_dir_;
+    cfg_.streaming.backend_url = parse_str(ini, "streaming.backend_url", "http://127.0.0.1:8000");
+    cfg_.streaming.format = parse_str(ini, "streaming.format", "mp3");
+    cfg_.streaming.quality_kbps = parse_int(ini, "streaming.quality", 320, 64, 1411);
+    cfg_.streaming.max_tracks_per_link = parse_int(ini, "streaming.max_tracks_per_link", 50, 1, 500);
+    cfg_.streaming.session_id = parse_str(ini, "streaming.session_id", "");
 }
 
 void StationManager::scan_station_tracks(StationData& st, bool preserve_current) {
@@ -127,7 +274,7 @@ void StationManager::scan_station_tracks(StationData& st, bool preserve_current)
         if (ec) { ec.clear(); continue; }
         if (!it->is_regular_file(ec)) continue;
         if (is_supported_audio_ext(it->path())) {
-            found.push_back(it->path());
+            found.push_back(it->path().lexically_normal());
         }
     }
     std::sort(found.begin(), found.end());
@@ -143,7 +290,7 @@ void StationManager::scan_station_tracks(StationData& st, bool preserve_current)
     rebuild_play_order(st, false);
     if (!prev_path.empty()) {
         for (size_t i = 0; i < st.order.size(); ++i) {
-            if (st.tracks[st.order[i]].path == prev_path) {
+            if (paths_equal_ci(st.tracks[st.order[i]].path, prev_path)) {
                 st.order_pos = i;
                 break;
             }
@@ -180,7 +327,7 @@ void StationManager::ensure_track_tags(StationData& st, size_t track_idx) {
 }
 
 void StationManager::advance_radio_clock(StationData& st, std::chrono::steady_clock::time_point now) {
-    if (!cfg_.radio_clock || st.paused || st.order.empty()) {
+    if (!st.radio_clock || st.paused || st.order.empty()) {
         st.last_clock_update = now;
         return;
     }
@@ -251,7 +398,7 @@ std::vector<engine::StationInit> StationManager::initialize() {
     }
     std::sort(dirs.begin(), dirs.end());
 
-    // If user put audio files directly in stations\ with no subfolders, treat stations\ itself as one station
+    // If user put audio files (or links.txt) directly in stations\ with no subfolders, treat stations\ itself as one station
     bool has_loose = false;
     if (dirs.empty() && std::filesystem::is_directory(cfg_.stations_dir, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(cfg_.stations_dir, ec)) {
@@ -260,11 +407,15 @@ std::vector<engine::StationInit> StationManager::initialize() {
                 break;
             }
         }
+        if (!has_loose && cfg_.streaming.enabled && station_has_stream_links(cfg_.stations_dir)) {
+            has_loose = true;
+        }
         if (has_loose) dirs.push_back(cfg_.stations_dir);
     }
 
     auto now = std::chrono::steady_clock::now();
     std::vector<engine::StationInit> init_list;
+    bool any_stream_station = false;
 
     for (const auto& d : dirs) {
         if (static_cast<int>(stations_.size()) >= kMaxStations) break;
@@ -281,11 +432,20 @@ std::vector<engine::StationInit> StationManager::initialize() {
         st.shuffle = parse_bool(st_ini, "shuffle", st.shuffle);
         st.volume = parse_float(st_ini, "volume", 1.0f, 0.0f, 3.0f);
 
+        st.has_stream_links = cfg_.streaming.enabled && station_has_stream_links(st.dir);
+        st.radio_clock = st.has_stream_links ? false : cfg_.radio_clock;
+        if (st_ini.find("radio_clock") != st_ini.end()) {
+            st.radio_clock = parse_bool(st_ini, "radio_clock", st.radio_clock);
+        }
+        if (st_ini.find("pause_with_radio") != st_ini.end()) {
+            st.radio_clock = !parse_bool(st_ini, "pause_with_radio", !st.radio_clock);
+        }
         scan_station_tracks(st, false);
-        if (st.tracks.empty()) {
+        if (st.tracks.empty() && !st.has_stream_links) {
             Logger::write("station: skipping empty folder '%s'", st.id.c_str());
             continue;
         }
+        if (st.has_stream_links) any_stream_station = true;
 
         int idx = static_cast<int>(stations_.size());
         engine::StationInit init;
@@ -293,15 +453,22 @@ std::vector<engine::StationInit> StationManager::initialize() {
         init.display_name = st.name;
         init.icon_rgba = load_or_generate_station_icon(st.dir, st.name, idx);
 
-        Logger::write("station[%d]: '%s' (%zu tracks, shuffle=%d, vol=%.2f)",
-                      idx, st.name.c_str(), st.tracks.size(), st.shuffle ? 1 : 0, st.volume);
+        Logger::write("station[%d]: '%s' (%zu tracks%s, shuffle=%d, radio_clock=%d, vol=%.2f)",
+                      idx, st.name.c_str(), st.tracks.size(),
+                      st.has_stream_links ? ", streaming" : "",
+                      st.shuffle ? 1 : 0, st.radio_clock ? 1 : 0, st.volume);
         stations_.push_back(std::move(st));
         init_list.push_back(std::move(init));
     }
 
+    if (cfg_.streaming.enabled && !is_valid_session_id(cfg_.streaming.session_id)) {
+        cfg_.streaming.session_id = generate_session_id();
+        persist_session_id(base_dir_ / "local_radio.ini", cfg_.streaming.session_id, any_stream_station);
+    }
+
     load_state();
     if (stations_.empty()) {
-        Logger::write("station: no stations with audio files found in '%s'",
+        Logger::write("station: no stations with audio files or links.txt found in '%s'",
                       wide_to_utf8(cfg_.stations_dir.wstring()).c_str());
     }
     return init_list;
@@ -311,7 +478,11 @@ void StationManager::publish_now_playing(int idx) {
     if (idx < 0 || idx >= static_cast<int>(stations_.size())) return;
     auto& st = stations_[idx];
     if (st.order.empty()) {
-        engine::set_station_song(idx, st.name, "No Tracks");
+        if (st.has_stream_links) {
+            engine::set_station_song(idx, "Syncing stream...", "Spotify / Apple / YT / Deezer / Tidal");
+        } else {
+            engine::set_station_song(idx, st.name, "No Tracks");
+        }
         return;
     }
     size_t ti = st.order[st.order_pos];
@@ -319,13 +490,96 @@ void StationManager::publish_now_playing(int idx) {
     engine::set_station_song(idx, st.tracks[ti].tags.title, st.tracks[ti].tags.artist);
 }
 
+void StationManager::on_track_ready(int station_idx, const std::filesystem::path& path) {
+    if (!running_.load(std::memory_order_relaxed)) return;
+    if (path.empty() || !is_supported_audio_ext(path)) return;
+
+    const auto norm_path = path.lexically_normal();
+    bool notify = false;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (station_idx < 0 || station_idx >= static_cast<int>(stations_.size())) return;
+        auto& st = stations_[station_idx];
+
+        for (const auto& existing : st.tracks) {
+            if (paths_equal_ci(existing.path, norm_path)) return;
+        }
+
+        const bool was_empty = st.order.empty();
+        const size_t new_track_idx = st.tracks.size();
+
+        TrackItem item;
+        item.path = norm_path;
+        st.tracks.push_back(std::move(item));
+
+        if (was_empty) {
+            st.order.push_back(new_track_idx);
+            st.order_pos = 0;
+            st.elapsed_sec = 0.0;
+            st.last_clock_update = std::chrono::steady_clock::now();
+            if (station_idx == active_idx_) {
+                need_seek_ = false;
+                seek_target_sec_ = 0.0;
+                ++command_gen_;
+            }
+            publish_now_playing(station_idx);
+        } else if (!st.shuffle) {
+            st.order.push_back(new_track_idx);
+        } else {
+            // Insert randomly after the currently playing track so order_pos stays undisturbed
+            const size_t lo = std::min(st.order_pos + 1, st.order.size());
+            const size_t hi = st.order.size();
+            std::random_device rd;
+            std::mt19937 rng(rd() ^ joaat(st.id) ^ static_cast<uint32_t>(new_track_idx));
+            std::uniform_int_distribution<size_t> dist(lo, hi);
+            const size_t insert_pos = dist(rng);
+            st.order.insert(st.order.begin() + static_cast<std::ptrdiff_t>(insert_pos), new_track_idx);
+        }
+
+        Logger::write("stream: [%d] '%s' track ready: '%s' (%zu tracks)",
+                      station_idx, st.name.c_str(),
+                      wide_to_utf8(norm_path.filename().wstring()).c_str(),
+                      st.tracks.size());
+        notify = true;
+    }
+
+    if (notify) {
+        cv_.notify_all();
+    }
+}
+
 void StationManager::start(uintptr_t game_image) {
     if (running_.exchange(true)) return;
     game_image_ = game_image;
 
     // Seed initial wheel title/artist for every station so scrolling the wheel shows track names immediately
-    for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
-        publish_now_playing(i);
+    std::vector<SyncStation> sync_stations;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sync_stations.reserve(stations_.size());
+        for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
+            publish_now_playing(i);
+            SyncStation ss;
+            ss.station_idx = i;
+            ss.dir = stations_[i].dir;
+            ss.name = stations_[i].name;
+            sync_stations.push_back(std::move(ss));
+        }
+    }
+
+    if (cfg_.streaming.enabled) {
+        sabrina_sync_.configure(cfg_.streaming, [this](int idx, const std::filesystem::path& p) {
+            on_track_ready(idx, p);
+        });
+        sabrina_sync_.set_stations(std::move(sync_stations));
+        if (sabrina_sync_.start()) {
+            Logger::write("stream: SabrinaSync started (mode=%s, backend=%s, format=%s, quality=%d)",
+                          cfg_.streaming.mode.c_str(),
+                          cfg_.streaming.backend_url.c_str(),
+                          cfg_.streaming.format.c_str(),
+                          cfg_.streaming.quality_kbps);
+        }
     }
 
     if (cfg_.show_hud) hud_.start();
@@ -336,6 +590,7 @@ void StationManager::start(uintptr_t game_image) {
 void StationManager::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
+    sabrina_sync_.stop();
     hud_.stop();
     if (control_thread_.joinable()) control_thread_.join();
     if (decoder_thread_.joinable()) decoder_thread_.join();
@@ -382,16 +637,39 @@ void StationManager::handle_control_action(ControlAction act, bool& out_bump_toa
     out_bump_toast = false;
     if (act == ControlAction::None) return;
 
-    std::lock_guard<std::mutex> lk(mu_);
     if (act == ControlAction::Rescan) {
-        for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
-            scan_station_tracks(stations_[i], true);
-            publish_now_playing(i);
-            Logger::write("radio: rescanned '%s' -> %zu tracks",
-                          stations_[i].name.c_str(), stations_[i].tracks.size());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
+                const bool was_empty = stations_[i].order.empty();
+                stations_[i].has_stream_links = cfg_.streaming.enabled && station_has_stream_links(stations_[i].dir);
+                auto st_ini = parse_ini(stations_[i].dir / "station.ini");
+                stations_[i].radio_clock = stations_[i].has_stream_links ? false : cfg_.radio_clock;
+                if (st_ini.find("radio_clock") != st_ini.end()) {
+                    stations_[i].radio_clock = parse_bool(st_ini, "radio_clock", stations_[i].radio_clock);
+                }
+                if (st_ini.find("pause_with_radio") != st_ini.end()) {
+                    stations_[i].radio_clock = !parse_bool(st_ini, "pause_with_radio", !stations_[i].radio_clock);
+                }
+                scan_station_tracks(stations_[i], true);
+                if (was_empty && !stations_[i].order.empty() && i == active_idx_) {
+                    need_seek_ = false;
+                    seek_target_sec_ = 0.0;
+                    ++command_gen_;
+                }
+                publish_now_playing(i);
+                Logger::write("radio: rescanned '%s' -> %zu tracks",
+                              stations_[i].name.c_str(), stations_[i].tracks.size());
+            }
+        }
+        cv_.notify_all();
+        if (cfg_.streaming.enabled) {
+            sabrina_sync_.request_resync();
         }
         return;
     }
+
+    std::lock_guard<std::mutex> lk(mu_);
 
     if (active_idx_ < 0 || active_idx_ >= static_cast<int>(stations_.size())) return;
     auto& st = stations_[active_idx_];
@@ -470,10 +748,17 @@ void StationManager::control_loop() {
             engine::keep_icons(game_image_);
         }
 
-        // Detect which custom station is active
+        // Detect pause menu / map state and active custom station
+        bool pause_open = engine::is_pause_menu_open(game_image_);
         int detected = engine::detect_active_station(game_image_);
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (pause_open) {
+                auto now = std::chrono::steady_clock::now();
+                for (auto& st : stations_) {
+                    st.last_clock_update = now;
+                }
+            }
             if (detected != active_idx_) {
                 switch_to_station(detected);
             }
@@ -487,29 +772,70 @@ void StationManager::control_loop() {
             if (bump_toast) ++toast_seq;
         }
 
-        // Update native-style Radio Wheel Volume & Controls HUD
+        // Update native-style Radio Wheel Progress & Volume HUD
         if (cfg_.show_hud) {
-            bool wheel_open = engine::is_radio_wheel_open(game_image_);
-            int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
-            int hud_idx = (tuned_idx >= 0) ? tuned_idx : detected;
-
             hsnap.using_gamepad = input.using_gamepad();
             hsnap.toast_seq = toast_seq;
-            if (hud_idx >= 0) {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (hud_idx < static_cast<int>(stations_.size())) {
-                    const auto& st = stations_[hud_idx];
-                    hsnap.custom_active = (detected >= 0);
-                    hsnap.radio_off = (detected < 0);
-                    hsnap.wheel_open = wheel_open && (tuned_idx >= 0 || detected >= 0);
-                    hsnap.paused = st.paused;
-                    hsnap.volume = std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
-                    hsnap.station_name = st.name;
-                }
-            } else {
+            if (pause_open) {
+                hsnap.wheel_open = false;
                 hsnap.custom_active = false;
                 hsnap.radio_off = false;
-                hsnap.wheel_open = false;
+                hsnap.has_track = false;
+                hsnap.elapsed_sec = 0.0;
+                hsnap.duration_sec = 0.0;
+            } else {
+                bool wheel_open = engine::is_radio_wheel_open(game_image_);
+                int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
+                int hud_idx = (tuned_idx >= 0) ? tuned_idx : detected;
+
+                if (hud_idx >= 0) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (hud_idx < static_cast<int>(stations_.size())) {
+                        const auto& st = stations_[hud_idx];
+                        hsnap.custom_active = (detected >= 0);
+                        hsnap.radio_off = (detected < 0);
+                        hsnap.wheel_open = wheel_open && (tuned_idx >= 0 || detected >= 0);
+                        hsnap.paused = st.paused;
+                        hsnap.volume = std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
+                        hsnap.station_name = st.name;
+
+                        hsnap.has_track = !st.order.empty();
+                        if (hsnap.has_track && st.order_pos < st.order.size()) {
+                            const size_t ti = st.order[st.order_pos];
+                            const double dur = (ti < st.tracks.size() &&
+                                                std::isfinite(st.tracks[ti].duration_sec) &&
+                                                st.tracks[ti].duration_sec > 0.0)
+                                ? st.tracks[ti].duration_sec
+                                : 0.0;
+                            double elapsed = (std::isfinite(st.elapsed_sec) && st.elapsed_sec > 0.0)
+                                ? st.elapsed_sec
+                                : 0.0;
+                            if (dur > 0.0 && elapsed > dur) {
+                                elapsed = dur;
+                            }
+                            hsnap.elapsed_sec = elapsed;
+                            hsnap.duration_sec = dur;
+                        } else {
+                            hsnap.has_track = false;
+                            hsnap.elapsed_sec = 0.0;
+                            hsnap.duration_sec = 0.0;
+                        }
+                    } else {
+                        hsnap.custom_active = false;
+                        hsnap.radio_off = false;
+                        hsnap.wheel_open = false;
+                        hsnap.has_track = false;
+                        hsnap.elapsed_sec = 0.0;
+                        hsnap.duration_sec = 0.0;
+                    }
+                } else {
+                    hsnap.custom_active = false;
+                    hsnap.radio_off = false;
+                    hsnap.wheel_open = false;
+                    hsnap.has_track = false;
+                    hsnap.elapsed_sec = 0.0;
+                    hsnap.duration_sec = 0.0;
+                }
             }
             hud_.update(hsnap);
         }

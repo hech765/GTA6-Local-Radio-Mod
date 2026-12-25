@@ -646,6 +646,22 @@ std::vector<uint8_t> extract_mp4_cover(std::ifstream& f) {
     return {};
 }
 
+std::vector<uint8_t> load_track_sidecar_cover(const std::filesystem::path& file_path) {
+    static constexpr const wchar_t* kExts[] = { L".jpg", L".jpeg", L".png" };
+    std::error_code ec;
+    for (const wchar_t* ext : kExts) {
+        auto p = file_path;
+        p.replace_extension(ext);
+        if (!std::filesystem::is_regular_file(p, ec)) continue;
+        auto sz = std::filesystem::file_size(p, ec);
+        if (ec || sz == 0 || sz > kMaxCoverBytes) continue;
+        std::ifstream f(p, std::ios::binary);
+        if (!f) continue;
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    return {};
+}
+
 std::vector<uint8_t> load_sidecar_cover(const std::filesystem::path& track_dir) {
     static constexpr const wchar_t* kNames[] = {
         L"cover.jpg", L"cover.png", L"folder.jpg", L"folder.png",
@@ -677,6 +693,10 @@ std::vector<uint8_t> extract_track_cover_bytes(const std::filesystem::path& file
         else if (ext == ".ogg" || ext == ".oga" || ext == ".opus") img = extract_ogg_cover(f);
         else if (ext == ".m4a" || ext == ".mp4" || ext == ".aac") img = extract_mp4_cover(f);
     }
+    if (!img.empty()) return img;
+
+    // Per-track sidecar image (<stem>.jpg / <stem>.jpeg / <stem>.png in same directory)
+    img = load_track_sidecar_cover(file_path);
     if (!img.empty()) return img;
 
     // Fallback: album subfolder sidecar image (cover.jpg / folder.jpg / etc.)

@@ -164,6 +164,101 @@ function Resolve-TargetDir([string]$RunnerDir) {
     return (Join-Path $RunnerDir 'mods')
 }
 
+function Ensure-LinksFile([string]$StationsDir, [string]$StationName = 'Streaming Radio') {
+    if (-not (Test-Path -LiteralPath $StationsDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $StationsDir | Out-Null
+    }
+    $cleanName = ($StationName -replace '[<>:"/\\|?*]', '').Trim().Trim('.')
+    if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = 'Streaming Radio' }
+    $stationDir = Join-Path $StationsDir $cleanName
+    if (-not (Test-Path -LiteralPath $stationDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $stationDir | Out-Null
+    }
+    $linksPath = Join-Path $stationDir 'links.txt'
+    if (-not (Test-Path -LiteralPath $linksPath -PathType Leaf)) {
+        $template = @(
+            '# GTA VI Local Radio - Streaming Links',
+            '# Paste Spotify, Apple Music, YouTube / YouTube Music, Deezer, or Tidal links below (one URL per line).',
+            '# Works out of the box with zero server, zero API keys, and zero cookies!',
+            '# Lines starting with # are ignored. Save this file and launch GTA VI (or press F9 in-game to rescan).',
+            '#',
+            '# Examples (remove the leading # to enable):',
+            '# https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM',
+            '# https://music.apple.com/us/album/example/123456789',
+            '# https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+            '# https://www.deezer.com/us/playlist/example-id',
+            '# https://tidal.com/browse/track/example-id',
+            ''
+        ) -join "`r`n"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($linksPath, $template, $utf8NoBom)
+    }
+    return $linksPath
+}
+
+function Find-LinksFiles([string]$StationsDir) {
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $StationsDir -PathType Container)) { return ,$found }
+    $rootLinks = Join-Path $StationsDir 'links.txt'
+    if (Test-Path -LiteralPath $rootLinks -PathType Leaf) {
+        $found.Add($rootLinks)
+    }
+    try {
+        Get-ChildItem -LiteralPath $StationsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+            $p = Join-Path $_.FullName 'links.txt'
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                $found.Add($p)
+            }
+        }
+    } catch {}
+    return ,$found
+}
+
+function Install-YtDlp([string]$TargetDir) {
+    $ytdlpUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+    $toolsDir = Join-Path $TargetDir 'tools'
+    $destExe = Join-Path $toolsDir 'yt-dlp.exe'
+    $tempFile = Join-Path $env:TEMP ('yt_dlp_dl_' + [guid]::NewGuid().ToString('N') + '.exe')
+    $prevProgress = $ProgressPreference
+    try {
+        if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+        }
+        Write-Host 'Downloading official yt-dlp.exe from GitHub (for zero-server streaming links)...' -ForegroundColor Cyan
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $ytdlpUrl -OutFile $tempFile -UseBasicParsing
+
+        $info = Get-Item -LiteralPath $tempFile
+        $hdr = New-Object byte[] 2
+        $fs = [System.IO.File]::OpenRead($tempFile)
+        try {
+            $read = $fs.Read($hdr, 0, 2)
+        } finally {
+            $fs.Dispose()
+        }
+        if ($info.Length -lt 1048576 -or $read -lt 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+            throw 'Downloaded yt-dlp.exe failed validation (missing PE header or file too small).'
+        }
+
+        Copy-Item -LiteralPath $tempFile -Destination $destExe -Force
+        $sizeMB = [math]::Round($info.Length / 1048576, 1)
+        Write-Host "Installed yt-dlp.exe ($sizeMB MB) -> $destExe" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host ''
+        Write-Host "WARNING: Could not install yt-dlp.exe: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host 'The main Local Radio mod still works normally for local music files.' -ForegroundColor DarkGray
+        Write-Host "You can retry anytime via option [4] or manually place yt-dlp.exe in: $toolsDir" -ForegroundColor DarkGray
+        return $false
+    } finally {
+        $ProgressPreference = $prevProgress
+        if (Test-Path -LiteralPath $tempFile -PathType Leaf) {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Do-Install {
     $runnerDir = Pick-RunnerFolder
     if (-not $runnerDir) { return }
@@ -240,27 +335,130 @@ function Do-Install {
             '',
             'Optional per-station files:',
             '  icon.png     - Any square image (auto-resized to 256x256) for the wheel icon.',
-            '  station.ini  - Optional overrides: name=, shuffle=, volume='
+            '  station.ini  - Optional overrides: name=, shuffle=, volume=, radio_clock=, pause_with_radio=',
+            '  links.txt    - Spotify / Apple Music / YouTube / Deezer / Tidal URLs (one per line; works zero-server!)'
         ) -join "`r`n"
         Set-Content -LiteralPath (Join-Path $starter 'PUT_MUSIC_HERE.txt') -Value $guide -Encoding UTF8
     }
 
+    $ytdlpPath = Join-Path $targetDir 'tools\yt-dlp.exe'
+    $ytdlpInstalled = Test-Path -LiteralPath $ytdlpPath -PathType Leaf
+    Write-Host ''
+    $enableStream = Read-Host 'Enable zero-server streaming links (Spotify/Apple/YT/Deezer/Tidal via yt-dlp.exe)? (Y/n)'
+    $primaryLinks = $null
+    if ($enableStream -ine 'n') {
+        if ($ytdlpInstalled) {
+            Write-Host "Found existing yt-dlp.exe at $ytdlpPath" -ForegroundColor DarkGray
+            $updYt = Read-Host 'Update existing yt-dlp.exe to latest? (y/N)'
+            if ($updYt -ieq 'y') {
+                $null = Install-YtDlp $targetDir
+            }
+        } else {
+            $null = Install-YtDlp $targetDir
+        }
+        $existingLinks = Find-LinksFiles $stationsDir
+        if ($existingLinks.Count -gt 0) {
+            $primaryLinks = $existingLinks[0]
+        } else {
+            $primaryLinks = Ensure-LinksFile $stationsDir 'Streaming Radio'
+        }
+    }
+
+    $ytdlpReady = Test-Path -LiteralPath $ytdlpPath -PathType Leaf
     Write-Host ''
     Write-Host '============================================================' -ForegroundColor Green
     Write-Host '  Installed successfully!' -ForegroundColor Green
     Write-Host '============================================================' -ForegroundColor Green
     Write-Host "  Plugin:   $(Join-Path $targetDir $AsiName)"
     Write-Host "  Stations: $stationsDir"
+    if ($ytdlpReady) {
+        Write-Host "  yt-dlp:   $ytdlpPath (zero-server streaming links ready)"
+    } else {
+        Write-Host '  yt-dlp:   Not installed (run option [4] anytime for zero-server streaming links)' -ForegroundColor DarkGray
+    }
+    if ($primaryLinks) {
+        Write-Host "  Links:    $primaryLinks" -ForegroundColor Cyan
+    }
     Write-Host ''
-    Write-Host '  Next step: Drop your music files into a folder inside:' -ForegroundColor White
+    Write-Host '  Next step: Paste music links into links.txt, or drop audio files into:' -ForegroundColor White
     Write-Host "    $stationsDir" -ForegroundColor Yellow
     Write-Host '  Each subfolder becomes its own radio station in GTA VI!' -ForegroundColor White
     Write-Host ''
 
-    $open = Read-Host 'Open the stations folder now? (Y/n)'
-    if ($open -ine 'n') {
-        Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
+    if ($primaryLinks) {
+        $openLinks = Read-Host 'Open links.txt in Notepad now to paste your music links? (Y/n)'
+        if ($openLinks -ine 'n') {
+            Start-Process notepad.exe -ArgumentList "`"$primaryLinks`""
+        }
+        $openFolder = Read-Host 'Also open the stations folder? (y/N)'
+        if ($openFolder -ieq 'y') {
+            Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
+        }
+    } else {
+        $open = Read-Host 'Open the stations folder now? (Y/n)'
+        if ($open -ine 'n') {
+            Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
+        }
     }
+}
+
+function Do-OpenLinks {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    $stationsDir = Join-Path $targetDir 'stations'
+    if (-not (Test-Path -LiteralPath $stationsDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $stationsDir | Out-Null
+    }
+
+    $existing = Find-LinksFiles $stationsDir
+    $chosen = $null
+
+    if ($existing.Count -eq 0) {
+        $chosen = Ensure-LinksFile $stationsDir 'Streaming Radio'
+        Write-Host "Created $chosen" -ForegroundColor Green
+    } else {
+        Write-Host ''
+        Write-Host 'Streaming station links.txt file(s):' -ForegroundColor Yellow
+        for ($i = 0; $i -lt $existing.Count; $i++) {
+            $rel = $existing[$i].Substring($stationsDir.Length).TrimStart('\')
+            Write-Host ("  [{0}] {1}" -f ($i + 1), $rel)
+        }
+        Write-Host '  [N] Create a new streaming station...'
+        Write-Host ''
+        $pick = Read-Host 'Select links.txt to open [1]'
+        if ([string]::IsNullOrWhiteSpace($pick)) { $pick = '1' }
+        if ($pick -match '^[0-9]+$') {
+            $idx = [int]$pick - 1
+            if ($idx -ge 0 -and $idx -lt $existing.Count) {
+                $chosen = $existing[$idx]
+            }
+        } elseif ($pick -ieq 'N') {
+            $newName = Read-Host 'New station name (e.g. Vice Vibes)'
+            if (-not [string]::IsNullOrWhiteSpace($newName)) {
+                $chosen = Ensure-LinksFile $stationsDir $newName
+                Write-Host "Created $chosen" -ForegroundColor Green
+            }
+        }
+    }
+
+    if ($chosen) {
+        Write-Host "Opening $chosen in Notepad..." -ForegroundColor Cyan
+        Start-Process notepad.exe -ArgumentList "`"$chosen`""
+    }
+}
+
+function Do-InstallYtDlp {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    Write-Host ''
+    Write-Host "Runner folder: $runnerDir" -ForegroundColor DarkGray
+    Write-Host "Target folder: $targetDir" -ForegroundColor Cyan
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+    $null = Install-YtDlp $targetDir
 }
 
 function Do-OpenStations {
@@ -291,6 +489,14 @@ function Do-Uninstall {
                 Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
             }
         }
+        $ytdlpFile = Join-Path $targetDir 'tools\yt-dlp.exe'
+        if (Test-Path -LiteralPath $ytdlpFile -PathType Leaf) {
+            Remove-Item -LiteralPath $ytdlpFile -Force -ErrorAction SilentlyContinue
+        }
+        $toolsDir = Join-Path $targetDir 'tools'
+        if ((Test-Path -LiteralPath $toolsDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $toolsDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+            Remove-Item -LiteralPath $toolsDir -Force -ErrorAction SilentlyContinue
+        }
         Write-Host ''
         Write-Host "Uninstalled $AsiName from $targetDir." -ForegroundColor Green
         Write-Host "Your music files in 'stations\' and 'local_radio.ini' were kept safe." -ForegroundColor DarkGray
@@ -303,8 +509,10 @@ try {
     Show-Header
     while ($true) {
         Write-Host '  [1] Install / Update Local Radio'
-        Write-Host '  [2] Open Stations Folder (add your music)'
-        Write-Host '  [3] Uninstall Local Radio (keeps your music safe)'
+        Write-Host '  [2] Open / Edit links.txt (add Spotify / Apple / YT / Deezer / Tidal links)'
+        Write-Host '  [3] Open Stations Folder (add local music files)'
+        Write-Host '  [4] Install / Update yt-dlp.exe (for zero-server streaming links)'
+        Write-Host '  [5] Uninstall Local Radio (keeps your music & links safe)'
         Write-Host '  [0] Exit'
         Write-Host ''
         $choice = Read-Host 'Choose an option [1]'
@@ -312,8 +520,10 @@ try {
 
         switch ($choice.Trim()) {
             '1' { Do-Install }
-            '2' { Do-OpenStations }
-            '3' { Do-Uninstall }
+            '2' { Do-OpenLinks }
+            '3' { Do-OpenStations }
+            '4' { Do-InstallYtDlp }
+            '5' { Do-Uninstall }
             '0' { exit 0 }
             default { Write-Host 'Invalid choice.' -ForegroundColor Red }
         }

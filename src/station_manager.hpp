@@ -6,6 +6,7 @@
 #include "hud_overlay.hpp"
 #include "input.hpp"
 #include "ring_buffer.hpp"
+#include "sabrina_sync.hpp"
 #include "tags.hpp"
 
 #include <atomic>
@@ -32,6 +33,7 @@ struct GlobalConfig {
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
     ControlKeys keys;
+    SyncConfig streaming;
 };
 
 struct TrackItem {
@@ -46,7 +48,9 @@ struct StationData {
     std::string name;
     std::filesystem::path dir;
     bool shuffle = true;
+    bool radio_clock = true;
     float volume = 1.0f;
+    bool has_stream_links = false;
 
     std::vector<TrackItem> tracks;
     std::vector<size_t> order;
@@ -88,12 +92,14 @@ private:
     void switch_to_station(int idx);
     void handle_control_action(ControlAction act, bool& out_bump_toast);
     void publish_now_playing(int idx);
+    void on_track_ready(int station_idx, const std::filesystem::path& path);
 
     std::filesystem::path base_dir_;
     GlobalConfig cfg_;
     LoudnessCache loudness_;
     StereoRingBuffer<> ring_;
     HudOverlay hud_;
+    SabrinaSync sabrina_sync_;
 
     std::mutex mu_;
     std::condition_variable cv_;

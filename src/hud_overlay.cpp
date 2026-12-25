@@ -124,6 +124,66 @@ void draw_shadow_text(Graphics& g, const std::wstring& txt, const Font& font,
     g.DrawString(txt.c_str(), static_cast<INT>(txt.size()), &font, rect, &sf, &br);
 }
 
+// Compute sanitized progress values shared by rendering and dirty-tracking
+struct TrackProgressState {
+    bool visible = false;
+    bool has_duration = false;
+    int elapsed_sec = 0;
+    int duration_sec = -1;
+    float ratio = 0.0f;
+};
+
+constexpr float kProgBarBaseW = 196.0f;
+
+TrackProgressState compute_track_progress(const HudSnapshot& s) {
+    TrackProgressState st{};
+    st.visible = s.wheel_open && s.has_track && !s.radio_off;
+    if (!st.visible) return st;
+
+    st.has_duration = std::isfinite(s.duration_sec) && (s.duration_sec > 0.5);
+    double dur = st.has_duration ? std::min(s.duration_sec, 359999.0) : 0.0;
+    double el  = (std::isfinite(s.elapsed_sec) && s.elapsed_sec > 0.0)
+                     ? std::min(s.elapsed_sec, 359999.0)
+                     : 0.0;
+    if (st.has_duration) {
+        el = std::min(el, dur);
+        st.duration_sec = static_cast<int>(std::floor(dur));
+        st.ratio = static_cast<float>(std::clamp(el / dur, 0.0, 1.0));
+    }
+    st.elapsed_sec = static_cast<int>(std::floor(el));
+    return st;
+}
+
+std::wstring format_time_label(int total_sec, bool valid) {
+    if (!valid || total_sec < 0) return L"--:--";
+    int hrs  = total_sec / 3600;
+    int mins = (total_sec % 3600) / 60;
+    int secs = total_sec % 60;
+    wchar_t buf[24];
+    if (hrs > 0) {
+        swprintf(buf, 24, L"%d:%02d:%02d", hrs, mins, secs);
+    } else {
+        swprintf(buf, 24, L"%d:%02d", mins, secs);
+    }
+    return std::wstring(buf);
+}
+
+// Draw tiny crisp vector pause bars (||) with soft drop shadow
+void draw_pause_icon(Graphics& g, float x, float y, float w, float h, Color fg) {
+    float bar_w = std::max(2.0f, w * 0.34f);
+    float gap_w = std::max(1.8f, w - bar_w * 2.0f);
+    float x2 = x + bar_w + gap_w;
+    float r = std::max(0.8f, bar_w * 0.3f);
+
+    SolidBrush sh(Color(155, 0, 0, 0));
+    fill_rounded_rect(g, sh, x + 1.0f,  y + 1.3f, bar_w, h, r);
+    fill_rounded_rect(g, sh, x2 + 1.0f, y + 1.3f, bar_w, h, r);
+
+    SolidBrush br(fg);
+    fill_rounded_rect(g, br, x,  y, bar_w, h, r);
+    fill_rounded_rect(g, br, x2, y, bar_w, h, r);
+}
+
 // Draw a GTA-style button prompt: crisp white rounded keycap (keyboard) or circular Xbox badge (gamepad)
 float measure_prompt_width(Graphics& g, const Font& font, const std::wstring& label, bool gamepad, float h) {
     if (gamepad) {
@@ -222,9 +282,10 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     const int gh = game_screen_rc.bottom - game_screen_rc.top;
     if (gw < 320 || gh < 200) return;
 
+    const TrackProgressState prog = compute_track_progress(s);
     const float sc = std::clamp(static_cast<float>(gh) / 1080.0f, 0.72f, 2.25f);
     const int card_w = static_cast<int>(std::lround(360.0f * sc));
-    const int card_h = static_cast<int>(std::lround(34.0f * sc));
+    const int card_h = static_cast<int>(std::lround((prog.visible ? 54.0f : 34.0f) * sc));
     if (!surf.ensure(card_w, card_h)) return;
 
     std::memset(surf.bits, 0, static_cast<size_t>(card_w) * static_cast<size_t>(card_h) * 4);
@@ -241,6 +302,7 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     FontFamily fam_ui(L"Segoe UI");
     const FontFamily& fam = (fam_cond.GetLastStatus() == Ok) ? fam_cond : fam_ui;
 
+    Font f_time(&fam, 12.5f * sc, FontStyleBold, UnitPixel);
     Font f_pct(&fam, 14.0f * sc, FontStyleBold, UnitPixel);
     Font f_key(&fam, 11.5f * sc, FontStyleBold, UnitPixel);
 
@@ -250,9 +312,87 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     sf_left.SetLineAlignment(StringAlignmentCenter);
     sf_left.SetFormatFlags(StringFormatFlagsNoWrap);
 
+    StringFormat sf_right(StringFormat::GenericTypographic());
+    sf_right.SetAlignment(StringAlignmentFar);
+    sf_right.SetLineAlignment(StringAlignmentCenter);
+    sf_right.SetFormatFlags(StringFormatFlagsNoWrap);
+
+    // Frameless Song Progress Bar right above volume bar when radio wheel is open on a playing/paused track:
+    //   [||] M:SS  ━━━━━━━━│────────  M:SS
+    if (prog.visible) {
+        const float prog_y = 4.0f * sc;
+        const float prog_row_h = 18.0f * sc;
+        const float prog_bar_w = kProgBarBaseW * sc;
+        const float prog_x = (W - prog_bar_w) * 0.5f;
+        const float prog_gap = 9.0f * sc;
+        const float time_box_w = std::max(36.0f * sc, prog_x - prog_gap - 2.0f * sc);
+
+        std::wstring el_str  = format_time_label(prog.elapsed_sec, true);
+        std::wstring dur_str = format_time_label(prog.duration_sec, prog.has_duration);
+
+        Color el_col = s.paused ? Color(196, 222, 218, 226) : Color(248, 252, 252, 255);
+        Color dur_col = s.paused
+                            ? Color(165, 206, 206, 214)
+                            : (prog.has_duration ? Color(218, 234, 236, 242) : Color(170, 210, 212, 220));
+
+        draw_shadow_text(g, el_str, f_time, RectF(prog_x - prog_gap - time_box_w, prog_y, time_box_w, prog_row_h),
+                         sf_right, el_col);
+
+        if (s.paused) {
+            RectF ebb{};
+            g.MeasureString(el_str.c_str(), static_cast<INT>(el_str.size()), &f_time, PointF(0, 0), &sf_left, &ebb);
+            float pause_w = 7.5f * sc;
+            float pause_h = 9.5f * sc;
+            float pause_x = std::max(3.0f * sc, (prog_x - prog_gap) - ebb.Width - 6.0f * sc - pause_w);
+            float pause_y = prog_y + (prog_row_h - pause_h) * 0.5f;
+            draw_pause_icon(g, pause_x, pause_y, pause_w, pause_h, Color(242, 255, 226, 236));
+        }
+
+        // Sleek thin track with subtle dark outline/shadow for legibility over bright skies
+        float ptr_h = std::max(3.0f, 3.5f * sc);
+        float ptr_y = prog_y + (prog_row_h - ptr_h) * 0.5f;
+        float ptr_r = ptr_h * 0.5f;
+
+        SolidBrush ptr_sh(Color(125, 0, 0, 0));
+        fill_rounded_rect(g, ptr_sh, prog_x - 1.0f, ptr_y - 1.0f, prog_bar_w + 2.0f, ptr_h + 2.2f, ptr_r + 1.0f);
+
+        SolidBrush ptr_bg(Color(s.paused ? 64 : 84, 255, 255, 255));
+        fill_rounded_rect(g, ptr_bg, prog_x, ptr_y, prog_bar_w, ptr_h, ptr_r);
+
+        if (prog.has_duration) {
+            float pfill_w = prog_bar_w * prog.ratio;
+            if (pfill_w >= 1.0f) {
+                if (s.paused) {
+                    SolidBrush pfill_br(Color(156, 214, 206, 214));
+                    fill_rounded_rect(g, pfill_br, prog_x, ptr_y, pfill_w, ptr_h, ptr_r);
+                } else {
+                    LinearGradientBrush pfill_br(
+                        PointF(prog_x, ptr_y),
+                        PointF(prog_x + prog_bar_w, ptr_y),
+                        Color(248, 255, 252, 253),
+                        Color(250, 255, 222, 236));
+                    fill_rounded_rect(g, pfill_br, prog_x, ptr_y, pfill_w, ptr_h, ptr_r);
+                }
+            }
+
+            // Small vertical playhead tick
+            float ptick_w = std::max(2.5f, 2.5f * sc);
+            float ptick_h = ptr_h + 5.0f * sc;
+            float ptick_x = std::clamp(prog_x + pfill_w - ptick_w * 0.5f, prog_x, prog_x + prog_bar_w - ptick_w);
+            float ptick_y = ptr_y - (ptick_h - ptr_h) * 0.5f;
+            SolidBrush ptick_sh(Color(160, 0, 0, 0));
+            g.FillRectangle(&ptick_sh, ptick_x - 1.0f, ptick_y - 1.0f, ptick_w + 2.0f, ptick_h + 2.2f);
+            SolidBrush ptick_br(s.paused ? Color(196, 228, 222, 230) : Color(255, 255, 255, 255));
+            g.FillRectangle(&ptick_br, ptick_x, ptick_y, ptick_w, ptick_h);
+        }
+
+        draw_shadow_text(g, dur_str, f_time, RectF(prog_x + prog_bar_w + prog_gap, prog_y, time_box_w, prog_row_h),
+                         sf_left, dur_col);
+    }
+
     // Single frameless volume bar — identical visual style to Rockstar's [Tab] ───█─── [Q] bar above
     // Centered horizontally: [Speaker] [-] [━━━━━━━│──────] [+] 100%
-    const float vol_y = 6.0f * sc;
+    const float vol_y = prog.visible ? (26.0f * sc) : (6.0f * sc);
     const float btn_h = 20.0f * sc;
     const float icon_sz = 16.0f * sc;
     const float bar_w = 144.0f * sc;
@@ -413,7 +553,16 @@ void HudOverlay::ui_thread_main() {
     // Dirty tracking to avoid redrawing identical frames while wheel stays open
     float last_rendered_alpha = -1.0f;
     float last_rendered_vol = -1.0f;
+    float last_rendered_hx = -1.0f;
+    float last_rendered_hy = -1.0f;
     bool last_rendered_pad = false;
+    bool last_rendered_show_prog = false;
+    bool last_rendered_paused = false;
+    int last_rendered_elapsed_sec = -1;
+    int last_rendered_duration_sec = -2;
+    int last_rendered_prog_px = -2;
+    std::string last_rendered_key_down;
+    std::string last_rendered_key_up;
     RECT last_game_rc{};
 
     while (running_.load(std::memory_order_relaxed)) {
@@ -473,16 +622,44 @@ void HudOverlay::ui_thread_main() {
         ClientToScreen(game_hwnd, &br);
         RECT screen_rc = { tl.x, tl.y, br.x, br.y };
 
+        const int gh = screen_rc.bottom - screen_rc.top;
+        const float sc = std::clamp(static_cast<float>(gh) / 1080.0f, 0.72f, 2.25f);
+        const TrackProgressState prog = compute_track_progress(s);
+        const int prog_px = (prog.visible && prog.has_duration)
+                                ? static_cast<int>(std::lround(prog.ratio * (kProgBarBaseW * sc)))
+                                : -1;
+
         bool dirty = (std::fabs(alpha - last_rendered_alpha) > 0.004f) ||
                      (std::fabs(s.volume - last_rendered_vol) > 0.001f) ||
+                     (std::fabs(s.hud_x - last_rendered_hx) > 0.0005f) ||
+                     (std::fabs(s.hud_y - last_rendered_hy) > 0.0005f) ||
                      (s.using_gamepad != last_rendered_pad) ||
+                     (prog.visible != last_rendered_show_prog) ||
+                     (s.key_vol_down != last_rendered_key_down) ||
+                     (s.key_vol_up != last_rendered_key_up) ||
                      (std::memcmp(&screen_rc, &last_game_rc, sizeof(RECT)) != 0);
+
+        if (!dirty && prog.visible) {
+            dirty = (s.paused != last_rendered_paused) ||
+                    (prog.elapsed_sec != last_rendered_elapsed_sec) ||
+                    (prog.duration_sec != last_rendered_duration_sec) ||
+                    (prog_px != last_rendered_prog_px);
+        }
 
         if (dirty) {
             render_hud(hwnd, surf, s, alpha, screen_rc);
             last_rendered_alpha = alpha;
             last_rendered_vol = s.volume;
+            last_rendered_hx = s.hud_x;
+            last_rendered_hy = s.hud_y;
             last_rendered_pad = s.using_gamepad;
+            last_rendered_show_prog = prog.visible;
+            last_rendered_paused = s.paused;
+            last_rendered_elapsed_sec = prog.elapsed_sec;
+            last_rendered_duration_sec = prog.duration_sec;
+            last_rendered_prog_px = prog_px;
+            last_rendered_key_down = s.key_vol_down;
+            last_rendered_key_up = s.key_vol_up;
             last_game_rc = screen_rc;
         }
 

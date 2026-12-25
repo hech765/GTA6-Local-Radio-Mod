@@ -13,7 +13,7 @@ Downloads:
 
 Each subfolder you put inside `stations/` becomes its own station on the radio wheel (up to 32 stations). Audio is fed into the game's WavePlayer mixer at 48 kHz stereo, so it comes from car speakers, muffles behind doors, fades with distance, and uses the normal radio volume setting.
 
-Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Completely offline, no extra DLLs or external tools needed, and the decoder thread sleeps when you aren't tuned to a custom station.
+Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded or per-track album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Syncs tracks directly from **Spotify**, **Apple Music**, **YouTube / YouTube Music**, **Deezer**, and **Tidal** links via `links.txt` **out of the box with zero backend server, zero API keys, and zero cookies** (and also auto-upgrades to [Sabrina Listens](https://github.com/hech765/sabrina-listens) if you run one). Local-only stations stay completely offline with zero network overhead, no extra DLLs, and the decoder thread sleeps when you aren't tuned to a custom station.
 
 ## Compatibility & Supported Runners
 
@@ -32,29 +32,77 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 ### Installer
 1. Close the game.
 2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `larp-launcher.exe`, `lmb.toml`, etc. is).
-3. Put your music into subfolders inside the `stations/` folder it opens:
+3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs `yt-dlp.exe`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal links immediately. (You can also open or create more streaming stations anytime via `[2] Open / Edit links.txt` in the installer.)
+4. Or drop local music files into subfolders inside `stations/` (via `[3] Open Stations Folder`):
 
 ```text
 stations/
   Synthwave FM/
     icon.png        (optional)
-    station.ini     (optional: name=, shuffle=, volume=)
+    station.ini     (optional: name=, shuffle=, volume=, radio_clock=, pause_with_radio=)
+    links.txt       (optional: Spotify / Apple Music / YouTube / YouTube Music / Deezer / Tidal URLs)
     track1.mp3
     track2.flac
   Hip-Hop/
     song.m4a
 ```
 
-4. Launch the game and open the radio wheel.
+5. Launch the game and open the radio wheel.
 
 If your music is already somewhere else on disk, run the game once so `local_radio.ini` gets created next to `local_radio.asi`, then change `stations_dir` to that folder path.
 
 ### Manual
 Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` folder (or `plugins/` if you use VISE). Create a `stations/` folder next to it and add your station subfolders.
 
+## Streaming Links (Spotify, Apple Music, YouTube / YouTube Music, Deezer & Tidal)
+
+**Works out of the box with ZERO backend server, ZERO API keys, and ZERO cookies!**
+
+Drop a `links.txt` file inside any `stations/<StationName>/` folder with track, album, or playlist URLs (one URL per line; blank lines and `#` comments are ignored):
+
+```text
+# stations/Vice Vibes/links.txt
+https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM
+https://music.apple.com/us/album/example/123456789
+https://music.youtube.com/playlist?list=RDCLAK5uy_example
+https://www.deezer.com/us/playlist/example-id
+https://tidal.com/browse/playlist/example-id
+```
+
+### How Direct Mode works (zero-server default)
+1. **1-click setup:** `Install-Local-Radio.cmd` automatically downloads the official standalone `yt-dlp.exe` into `mods/tools/yt-dlp.exe` (or `plugins/tools/yt-dlp.exe` on VISE) during `[1] Install / Update` — or anytime later via `[4] Install / Update yt-dlp.exe`. **No `ffmpeg`, no Python, no backend server, no API keys, and no browser cookies are required.**
+2. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, and Tidal links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
+3. **Native audio & per-track album art:** `yt-dlp.exe` caches native `.m4a` / `.mp3` / `.opus` streams into `stations/<StationName>/stream_cache/` with no `ffmpeg` transcode needed, and downloads each track's album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
+
+### Playback, offline cache & optional Sabrina Listens backend
+- **Modes (`mode` in `local_radio.ini`):**
+  - `mode = auto` *(default)*: automatically uses a running [Sabrina Listens](https://github.com/hech765/sabrina-listens) backend on `backend_url` if reachable, and seamlessly falls back to built-in **Direct Mode** when no backend is running.
+  - `mode = direct`: always uses built-in zero-server Direct Mode (skips checking `backend_url`).
+  - `mode = sabrina`: uses only the Sabrina Listens backend (for local/hosted server-side FLAC/transcoding).
+- **Stream-first playback & offline cache:** Stations with `links.txt` appear on the radio wheel immediately (displaying `Syncing stream...` until the first track arrives). Tracks download into `stations/<StationName>/stream_cache/` so playback starts as soon as the first song lands, and `.sabrina_synced.tsv` caches synced tracks so they play offline on future launches without re-downloading.
+- **Pause through the in-game radio:** Because tracks stream straight into GTA VI's native radio engine with zero external Spotify/music app needed, turning the car radio **OFF** in the wheel pauses streaming playlist stations (`links.txt`) at the exact second, and turning it back **ON** resumes cleanly from that exact second. Opening the **Map / Pause Menu** automatically freezes playback clocks and hides the HUD so glancing at the map never desyncs or skips tracks.
+  - Local-only folders still behave like live broadcast radio (`radio_clock = true`) by default, while `links.txt` stations default to pause-on-radio-off (`radio_clock = false`).
+  - Override globally in `local_radio.ini` (`[general]`) or per station in `station.ini` with `radio_clock = true/false` — or its inverse alias `pause_with_radio = true/false` (setting `pause_with_radio = true` is equivalent to `radio_clock = false`).
+- **Zero overhead when unused:** If no station has a `links.txt` (or `enabled = false`), no background sync thread is started and `winhttp.dll` is never loaded.
+- **Configuration (`local_radio.ini`):**
+
+```ini
+[streaming]
+enabled = true
+mode = auto           # auto (Sabrina if running, else built-in Direct Mode), direct, or sabrina
+ytdlp_path =          # optional explicit path to yt-dlp.exe (auto-detects mods/tools/yt-dlp.exe or PATH)
+backend_url = http://127.0.0.1:8000
+format = mp3          # mp3, flac, m4a, aac, original (Sabrina backend)
+quality = 320         # 320, 256, or 192 (Sabrina backend mp3)
+max_tracks_per_link = 50
+session_id =          # optional X-Chords-Session (Sabrina backend; auto-generated if empty)
+```
+
+Press `F9` in-game after editing `links.txt` to trigger a live resync without restarting.
+
 ## Controls
 
-All bindings can be changed in `local_radio.ini`. When you open the radio wheel on a custom station (or adjust volume), a frameless native-style volume bar appears directly underneath the radio wheel (`show_hud = true`, adjustable with `hud_x` / `hud_y`).
+All bindings can be changed in `local_radio.ini`. When you open the radio wheel on a custom station, a frameless native-style **song progress bar** (`M:SS` elapsed / total) and **volume bar** appear directly underneath the radio wheel (`show_hud = true`, adjustable with `hud_x` / `hud_y`). Adjusting volume while driving displays only the minimal single-row volume bar, and opening the Map / Pause Menu hides the overlay automatically.
 
 - Next / previous song: `End` / `Home` (controller: hold D-pad Left + `B` / `X`)
 - Play / pause: `Pause` (controller: hold D-pad Left + `RS`)

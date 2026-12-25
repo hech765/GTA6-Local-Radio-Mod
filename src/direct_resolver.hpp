@@ -1,0 +1,84 @@
+#pragma once
+
+#include "track_matcher.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace lr {
+
+struct DirectEndpoints {
+    std::string deezer_api = "https://api.deezer.com";
+    std::string itunes_lookup = "https://itunes.apple.com/lookup";
+    std::string odesli_api = "https://api.song.link/v1-alpha.1/links";
+    std::string ytm_innertube = "https://music.youtube.com/youtubei/v1/search";
+    std::string yt_oembed = "https://www.youtube.com/oembed";
+    std::string spotify_embed_base = "https://open.spotify.com/embed";
+    std::string apple_music_web_base = "https://music.apple.com";
+};
+
+struct ResolvedResource {
+    std::string title;
+    std::string cover_url;
+    std::vector<ResolvedTrack> tracks;
+};
+
+// Strictly validate an 11-character YouTube video ID ([A-Za-z0-9_-]{11}).
+bool is_valid_youtube_video_id(const std::string& id);
+
+// Extract a valid 11-character YouTube video ID from watch?v=, youtu.be/, shorts/, embed/, or live/ URLs.
+// Returns empty string if none found.
+std::string extract_youtube_video_id(const std::string& url);
+
+// True if `url` is a YouTube or YouTube Music URL containing a `list=` playlist parameter
+// (or `/playlist` path).
+bool is_youtube_playlist_url(const std::string& url);
+
+// Resolve a public Spotify, Apple Music, Deezer, Tidal, or YouTube/YT Music link into track metadata
+// with zero backend server, zero API keys, and zero cookies.
+bool resolve_link_direct(const std::string& url,
+                         int max_tracks,
+                         ResolvedResource& out,
+                         std::string* out_err = nullptr,
+                         const DirectEndpoints& ep = {});
+
+// Match a ResolvedTrack to an exact 11-character YouTube video ID via:
+//  1) Existing valid `track.youtube_video_id` (score 100.0)
+//  2) Odesli exact platform lookup on `track.source_url` (score 100.0)
+//  3) YouTube Music InnerTube WEB_REMIX search + rank_track_candidates() (>= kTrackMatchThreshold)
+// Returns empty string if no confident match is found.
+std::string match_youtube_video_id(const ResolvedTrack& track,
+                                   const DirectEndpoints& ep = {},
+                                   double* out_score = nullptr,
+                                   std::string* out_err = nullptr);
+
+// Locate yt-dlp.exe by checking:
+//  1) `configured_path` (if non-empty)
+//  2) `<mod_dir>/tools/yt-dlp.exe`
+//  3) `<mod_dir>/yt-dlp.exe`
+//  4) `yt-dlp.exe` on system PATH via SearchPathW
+// Returns empty path if not found.
+std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
+                                            const std::filesystem::path& mod_dir);
+
+// Download audio for a strictly validated 11-character YouTube video ID using yt-dlp.exe
+// launched directly via CreateProcessW (CREATE_NO_WINDOW, never cmd /c).
+// Writes to `<output_stem_path>.<ext>`, sets `out_downloaded_file` to the verified non-empty file.
+bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
+                                  const std::string& video_id,
+                                  const std::filesystem::path& output_stem_path,
+                                  const std::atomic<bool>& running,
+                                  std::filesystem::path& out_downloaded_file,
+                                  std::string* out_err = nullptr);
+
+// Resolve a YouTube / YouTube Music playlist URL via `yt-dlp --flat-playlist --dump-single-json`.
+bool resolve_yt_playlist_ytdlp(const std::filesystem::path& ytdlp_exe,
+                               const std::string& playlist_url,
+                               int max_tracks,
+                               const std::atomic<bool>& running,
+                               ResolvedResource& out,
+                               std::string* out_err = nullptr);
+
+} // namespace lr
