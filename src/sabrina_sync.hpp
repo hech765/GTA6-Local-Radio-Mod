@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "direct_resolver.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -31,6 +32,7 @@ struct StreamLink {
 
 struct SyncConfig {
     bool enabled = true;
+    std::string mode = "auto"; // "auto", "direct", or "sabrina"
     std::string backend_url = "http://127.0.0.1:8000";
     // Supported Sabrina Listens formats/qualities:
     //   format: "mp3" (with quality_kbps 320/256/192), "flac", "m4a"/"aac" (-> aac_256), or "original"
@@ -39,6 +41,9 @@ struct SyncConfig {
     int quality_kbps = 320;
     int max_tracks_per_link = 50;
     std::string session_id; // X-Chords-Session (8..64 chars of [A-Za-z0-9_-]); auto-generated if empty/invalid
+    std::string ytdlp_path; // Optional explicit path to yt-dlp.exe (auto-detected in mod_dir/tools, mod_dir, or PATH)
+    std::filesystem::path mod_dir;
+    DirectEndpoints direct_endpoints;
     int batch_size = 3;
     int poll_interval_ms = 500;
     int job_timeout_ms = 180000;
@@ -146,11 +151,21 @@ private:
                      const std::string& session_id,
                      const TrackReadyCallback& cb,
                      const std::atomic<bool>& running_flag) const;
+    int sync_station_direct(const SyncStation& st,
+                            const SyncConfig& cfg,
+                            const std::filesystem::path& ytdlp_exe,
+                            const TrackReadyCallback& cb,
+                            const std::atomic<bool>& running_flag) const;
     bool check_backend_health(const std::string& base_url,
-                              const std::string& session_id) const;
+                              const std::string& session_id,
+                              int timeout_ms = 1500,
+                              bool log_failure = true) const;
     void maybe_download_station_cover(const SyncStation& st,
                                       const std::string& cover_url,
                                       const std::atomic<bool>& running_flag) const;
+    void maybe_download_track_cover(const std::filesystem::path& audio_path,
+                                    const std::string& cover_url,
+                                    const std::atomic<bool>& running_flag) const;
     bool any_station_has_links_locked() const;
 
     mutable std::mutex mu_;
@@ -161,6 +176,7 @@ private:
     std::vector<SyncStation> stations_;
 
     std::atomic<bool> running_{false};
+    mutable std::atomic<bool> logged_missing_ytdlp_{false};
     uint64_t sync_gen_ = 0;
     std::thread worker_;
 };

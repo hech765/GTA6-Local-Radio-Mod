@@ -12,6 +12,7 @@ struct Response {
     std::string body;
     std::string content_type;
     std::string error;
+    std::string final_url;
     bool ok() const { return status_code >= 200 && status_code < 300 && error.empty(); }
 };
 

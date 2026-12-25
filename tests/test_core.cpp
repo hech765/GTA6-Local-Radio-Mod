@@ -6,6 +6,7 @@
 
 #include "../src/audio_decoder.hpp"
 #include "../src/common.hpp"
+#include "../src/direct_resolver.hpp"
 #include "../src/engine_hooks.hpp"
 #include "../src/game.hpp"
 #include "../src/http_client.hpp"
@@ -14,6 +15,7 @@
 #include "../src/ring_buffer.hpp"
 #include "../src/sabrina_sync.hpp"
 #include "../src/tags.hpp"
+#include "../src/track_matcher.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -1011,9 +1013,941 @@ void test_http_client_and_sabrina_sync_e2e() {
     std::printf("[PASS] HTTP Client & SabrinaSync E2E (mock server, X-Chords-Session, atomic DL, zero re-DL)\n");
 }
 
+// Valid 1x1 solid blue PNG (RGB 0, 0, 255) to distinguish per-track sidecar from folder cover
+const std::vector<uint8_t>& tiny_blue_png() {
+    static const std::vector<uint8_t> kPng = {
+        0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A, 0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01, 0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+        0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41, 0x54,0x78,0x9C,0x63,0x60,0x60,0xF8,0x0F,
+        0x00,0x01,0x04,0x01,0x00,0x5D,0xCE,0x7B, 0x11,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+        0x44,0xAE,0x42,0x60,0x82
+    };
+    return kPng;
+}
+
+void test_track_matcher() {
+    // 1. clean_match_text normalization (case, UTF-8 diacritics, punctuation, whitespace)
+    assert(lr::clean_match_text("  Caf\xC3\xA9 -- Beyonc\xC3\xA9! (2024)  ") == "cafe beyonce 2024");
+    assert(lr::clean_match_text("M\xC3\xB6tley Cr\xC3\xBC""e: Kickstart My Heart") == "motley crue kickstart my heart");
+
+    lr::ResolvedTrack target;
+    target.title = "Alison";
+    target.artist = "Slowdive";
+    target.duration_seconds = 231; // 3:51
+
+    // 2. Exact studio match (>= 70)
+    lr::MatchCandidate exact;
+    exact.title = "Alison";
+    exact.artist = "Slowdive";
+    exact.uploader = "Slowdive - Topic";
+    exact.video_id = "goodStudio1";
+    exact.duration_seconds = 231;
+    double exact_score = lr::score_track_candidate(target, exact);
+    assert(exact_score >= lr::kTrackMatchThreshold);
+    assert(exact_score >= 95.0);
+
+    // 3. Hard reject ambient / sleep / noise loops
+    for (const char* bad_title : {
+            "Alison 1 hour loop",
+            "Alison sleep music",
+            "Alison rain sounds relaxing",
+            "Alison white noise 10 hours" }) {
+        lr::MatchCandidate amb = exact;
+        amb.title = bad_title;
+        assert(lr::score_track_candidate(target, amb) == 0.0);
+    }
+    // If target explicitly asks for rain sounds, do not hard-reject it
+    {
+        lr::ResolvedTrack rain_target;
+        rain_target.title = "Rain Sounds";
+        rain_target.artist = "Ambient";
+        rain_target.duration_seconds = 300;
+        lr::MatchCandidate rain_cand;
+        rain_cand.title = "Rain Sounds";
+        rain_cand.artist = "Ambient";
+        rain_cand.duration_seconds = 300;
+        assert(lr::score_track_candidate(rain_target, rain_cand) >= lr::kTrackMatchThreshold);
+    }
+
+    // 4. Hard reject >90s AND >50% duration mismatch (both too long and too short)
+    {
+        lr::MatchCandidate too_long = exact;
+        too_long.duration_seconds = 400; // diff=169 > 90, ratio=1.73 > 1.5
+        assert(lr::score_track_candidate(target, too_long) == 0.0);
+
+        lr::MatchCandidate too_short = exact;
+        too_short.duration_seconds = 100; // diff=131 > 90, ratio=0.43 < 0.5
+        assert(lr::score_track_candidate(target, too_short) == 0.0);
+
+        // Within 90s difference -> not hard rejected
+        lr::MatchCandidate slightly_off = exact;
+        slightly_off.duration_seconds = 240; // diff=9
+        assert(lr::score_track_candidate(target, slightly_off) >= lr::kTrackMatchThreshold);
+    }
+
+    // 5. Hard reject zero significant token overlap
+    {
+        lr::MatchCandidate unrelated = exact;
+        unrelated.title = "Bohemian Rhapsody";
+        assert(lr::score_track_candidate(target, unrelated) == 0.0);
+    }
+
+    // 6. Penalize unwanted modifiers (live, remix, slowed, reverb, sped up, nightcore, cover)
+    lr::MatchCandidate plain_studio = exact;
+    plain_studio.uploader = "SomeUser";
+    double base_score = lr::score_track_candidate(target, plain_studio);
+    assert(base_score >= 95.0);
+
+    for (const char* mod_title : {
+            "Alison (Live)",
+            "Alison (Remix)",
+            "Alison (Slowed)",
+            "Alison (Reverb)",
+            "Alison (Sped Up)",
+            "Alison (Nightcore)",
+            "Alison (Cover)" }) {
+        lr::MatchCandidate modded = plain_studio;
+        modded.title = mod_title;
+        double s = lr::score_track_candidate(target, modded);
+        assert(s < base_score - 25.0);
+        assert(s < lr::kTrackMatchThreshold);
+    }
+
+    // Double penalty for slowed + reverb drops very low
+    {
+        lr::MatchCandidate sr = plain_studio;
+        sr.title = "Alison (Slowed + Reverb)";
+        assert(lr::score_track_candidate(target, sr) < 45.0);
+    }
+
+    // 7. Reward requested modifier ("Acoustic" when target asks for "Acoustic")
+    {
+        lr::ResolvedTrack ac_target = target;
+        ac_target.title = "Alison (Acoustic)";
+        lr::MatchCandidate with_ac = plain_studio;
+        with_ac.title = "Alison (Acoustic)";
+        lr::MatchCandidate without_ac = plain_studio;
+        without_ac.title = "Alison";
+        double s_with = lr::score_track_candidate(ac_target, with_ac);
+        double s_without = lr::score_track_candidate(ac_target, without_ac);
+        assert(s_with >= lr::kTrackMatchThreshold);
+        assert(s_with > s_without);
+    }
+
+    // 8. Reward Topic / Official / VEVO channel bonus
+    {
+        // Use a slightly imperfect duration so scores are below the 100.0 clamp and +8 bonus is observable
+        lr::MatchCandidate generic = plain_studio;
+        generic.duration_seconds = 250; // diff=19 -> duration_score=65
+        generic.uploader = "RandomChannel";
+        double s_generic = lr::score_track_candidate(target, generic);
+
+        lr::MatchCandidate topic = generic;
+        topic.uploader = "Slowdive - Topic";
+        double s_topic = lr::score_track_candidate(target, topic);
+
+        lr::MatchCandidate official = generic;
+        official.uploader = "Slowdive Official";
+        double s_official = lr::score_track_candidate(target, official);
+
+        assert(std::fabs((s_topic - s_generic) - 8.0) < 1e-6);
+        assert(std::fabs((s_official - s_generic) - 8.0) < 1e-6);
+    }
+
+    // 9. rank_track_candidates() picks exact studio track over live / cover / slowed / ambient
+    {
+        std::vector<lr::MatchCandidate> pool;
+        lr::MatchCandidate c_live = plain_studio;
+        c_live.title = "Alison (Live at Glastonbury)";
+        c_live.video_id = "vidLive0001";
+        pool.push_back(c_live);
+
+        lr::MatchCandidate c_cover = plain_studio;
+        c_cover.title = "Alison (Acoustic Cover)";
+        c_cover.video_id = "vidCover001";
+        pool.push_back(c_cover);
+
+        lr::MatchCandidate c_slowed = plain_studio;
+        c_slowed.title = "Alison (Slowed + Reverb)";
+        c_slowed.video_id = "vidSlowed01";
+        pool.push_back(c_slowed);
+
+        lr::MatchCandidate c_ambient = plain_studio;
+        c_ambient.title = "Alison 1 hour sleep music";
+        c_ambient.video_id = "vidSleep001";
+        pool.push_back(c_ambient);
+
+        pool.push_back(exact); // "goodStudio1"
+
+        auto ranked = lr::rank_track_candidates(target, pool);
+        assert(ranked.size() == 5);
+        assert(ranked[0].video_id == "goodStudio1");
+        assert(ranked[0].match_score >= lr::kTrackMatchThreshold);
+        for (size_t i = 1; i < ranked.size(); ++i) {
+            assert(ranked[i - 1].match_score >= ranked[i].match_score);
+            assert(ranked[i].match_score < lr::kTrackMatchThreshold);
+        }
+        assert(ranked.back().match_score == 0.0);
+    }
+
+    std::printf("[PASS] TrackMatcher (normalization, ambient/duration rejects, modifiers, Topic bonus, ranking)\n");
+}
+
+void test_per_track_sidecar_cover() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "lr_test_track_sidecar";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    auto cache_dir = tmp_dir / "stream_cache";
+    std::filesystem::create_directories(cache_dir, ec);
+
+    const auto& red = tiny_red_png();
+    const auto& blue = tiny_blue_png();
+    assert(red != blue);
+
+    // Write folder-level cover.jpg (blue) in stream_cache
+    {
+        std::ofstream f(cache_dir / "cover.jpg", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(blue.data()), static_cast<std::streamsize>(blue.size()));
+    }
+
+    // 1. Untagged .m4a with per-track sidecar <stem>.jpg (red) -> must pick red over folder cover.jpg
+    auto m4a = cache_dir / "Slowdive - Alison.m4a";
+    { std::ofstream f(m4a, std::ios::binary); f << "RAW_M4A_NO_COVR"; }
+    {
+        std::ofstream f(cache_dir / "Slowdive - Alison.jpg", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(red.data()), static_cast<std::streamsize>(red.size()));
+    }
+    assert(lr::extract_track_cover_bytes(m4a, tmp_dir) == red);
+
+    // 2. Untagged .mp3 with per-track sidecar <stem>.png (red) -> must pick red over folder cover.jpg
+    auto mp3 = cache_dir / "Kavinsky - Nightcall.mp3";
+    { std::ofstream f(mp3, std::ios::binary); f << "RAW_MP3_NO_APIC"; }
+    {
+        std::ofstream f(cache_dir / "Kavinsky - Nightcall.png", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(red.data()), static_cast<std::streamsize>(red.size()));
+    }
+    assert(lr::extract_track_cover_bytes(mp3, tmp_dir) == red);
+
+    // 3. Untagged .m4a WITHOUT per-track sidecar -> falls back to folder-level cover.jpg (blue)
+    auto fallback_m4a = cache_dir / "NoSidecar - Track.m4a";
+    { std::ofstream f(fallback_m4a, std::ios::binary); f << "RAW_M4A_FALLBACK"; }
+    assert(lr::extract_track_cover_bytes(fallback_m4a, tmp_dir) == blue);
+
+    // 4. Per-track sidecar directly in station_root still works even though folder cover.jpg is skipped at station_root
+    auto root_m4a = tmp_dir / "Root - Song.m4a";
+    { std::ofstream f(root_m4a, std::ios::binary); f << "RAW_ROOT_M4A"; }
+    {
+        std::ofstream f(tmp_dir / "Root - Song.jpeg", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(red.data()), static_cast<std::streamsize>(red.size()));
+    }
+    assert(lr::extract_track_cover_bytes(root_m4a, tmp_dir) == red);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[PASS] Per-track sidecar cover priority (<stem>.jpg/.jpeg/.png over folder cover.jpg)\n");
+}
+
+// ---- Loopback HTTP/1.1 mock server for DirectResolver & Auto-Fallback tests ----
+
+class MockDirectServer {
+public:
+    MockDirectServer() = default;
+    ~MockDirectServer() { stop(); }
+
+    bool start() {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsa_ok_ = true;
+
+        listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_sock_ == INVALID_SOCKET) return false;
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(listen_sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return false;
+        int alen = sizeof(addr);
+        if (getsockname(listen_sock_, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) return false;
+        port_ = ntohs(addr.sin_port);
+
+        if (listen(listen_sock_, 16) != 0) return false;
+        running_.store(true);
+        thread_ = std::thread([this]() { serve_loop(); });
+        return true;
+    }
+
+    void stop() {
+        running_.store(false);
+        if (listen_sock_ != INVALID_SOCKET) {
+            closesocket(listen_sock_);
+            listen_sock_ = INVALID_SOCKET;
+        }
+        if (thread_.joinable()) thread_.join();
+        if (wsa_ok_) {
+            WSACleanup();
+            wsa_ok_ = false;
+        }
+    }
+
+    std::string base_url() const {
+        return "http://127.0.0.1:" + std::to_string(port_);
+    }
+
+    lr::DirectEndpoints endpoints() const {
+        lr::DirectEndpoints ep;
+        const std::string b = base_url();
+        ep.deezer_api = b + "/deezer";
+        ep.itunes_lookup = b + "/itunes/lookup";
+        ep.odesli_api = b + "/odesli/links";
+        ep.ytm_innertube = b + "/ytm/search";
+        ep.yt_oembed = b + "/yt/oembed";
+        ep.spotify_embed_base = b + "/spotify-embed";
+        ep.apple_music_web_base = b;
+        return ep;
+    }
+
+    size_t count_path_prefix(const std::string& method, const std::string& prefix) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& r : requests_) {
+            if (r.method == method && r.path.rfind(prefix, 0) == 0) ++n;
+        }
+        return n;
+    }
+
+    void clear_requests() {
+        std::lock_guard<std::mutex> lk(mu_);
+        requests_.clear();
+    }
+
+private:
+    static std::string lower_str(std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    void send_all(SOCKET s, const std::string& data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    }
+
+    void send_response(SOCKET s, int code, const std::string& reason,
+                       const std::string& content_type, const std::string& body) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << reason << "\r\n"
+            << "Content-Type: " << content_type << "\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n\r\n";
+        send_all(s, oss.str());
+        if (!body.empty()) send_all(s, body);
+    }
+
+    static std::string make_ytm_item(const std::string& vid,
+                                     const std::string& title,
+                                     const std::string& artist_or_uploader,
+                                     const std::string& duration_mmss) {
+        return "{\"musicResponsiveListItemRenderer\":{"
+            "\"playlistItemData\":{\"videoId\":" + lr::json::escape_string(vid) + "},"
+            "\"flexColumns\":["
+              "{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":["
+                "{\"text\":" + lr::json::escape_string(title) + "}"
+              "]}}},"
+              "{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":["
+                "{\"text\":\"Song\"},{\"text\":\" \xE2\x80\xA2 \"},"
+                "{\"text\":" + lr::json::escape_string(artist_or_uploader) + "},"
+                "{\"text\":\" \xE2\x80\xA2 \"},"
+                "{\"text\":" + lr::json::escape_string(duration_mmss) + "}"
+              "]}}}"
+            "]}}";
+    }
+
+    void handle_client(SOCKET c) {
+        DWORD timeout_ms = 5000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+
+        std::string raw;
+        char buf[4096];
+        size_t hdr_end = std::string::npos;
+        while (hdr_end == std::string::npos) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            raw.append(buf, static_cast<size_t>(n));
+            hdr_end = raw.find("\r\n\r\n");
+            if (raw.size() > 65536) return;
+        }
+
+        std::string header_part = raw.substr(0, hdr_end);
+        std::string body = raw.substr(hdr_end + 4);
+
+        std::istringstream hss(header_part);
+        std::string req_line;
+        std::getline(hss, req_line);
+        if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+
+        std::istringstream rlss(req_line);
+        std::string method, path;
+        rlss >> method >> path;
+
+        size_t content_len = 0;
+        std::string hline;
+        while (std::getline(hss, hline)) {
+            if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+            size_t col = hline.find(':');
+            if (col == std::string::npos) continue;
+            std::string k = lower_str(lr::trim(hline.substr(0, col)));
+            std::string val = lr::trim(hline.substr(col + 1));
+            if (k == "content-length") {
+                content_len = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+            }
+        }
+        while (body.size() < content_len) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            body.append(buf, static_cast<size_t>(n));
+        }
+        if (body.size() > content_len) body.resize(content_len);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            requests_.push_back(RecordedRequest{method, path, {}, body});
+        }
+
+        const std::string b = base_url();
+        const auto& red = tiny_red_png();
+        const auto& blue = tiny_blue_png();
+
+        if (method == "GET" && path == "/api/health") {
+            // Simulate Sabrina backend down -> triggers "auto" fallback to Direct Mode
+            send_response(c, 503, "Service Unavailable", "application/json", R"({"status":"down"})");
+        } else if (method == "GET" && path == "/art/track.png") {
+            send_response(c, 200, "OK", "image/png",
+                          std::string(reinterpret_cast<const char*>(red.data()), red.size()));
+        } else if (method == "GET" && path == "/art/station.png") {
+            send_response(c, 200, "OK", "image/png",
+                          std::string(reinterpret_cast<const char*>(blue.data()), blue.size()));
+        } else if (method == "GET" && path == "/deezer/track/3135556") {
+            std::string resp = "{"
+                "\"id\":3135556,"
+                "\"title\":\"Harder, Better, Faster, Stronger\","
+                "\"duration\":224,"
+                "\"link\":\"https://www.deezer.com/track/3135556\","
+                "\"artist\":{\"name\":\"Daft Punk\"},"
+                "\"album\":{\"title\":\"Discovery\",\"cover_xl\":" + lr::json::escape_string(b + "/art/track.png") + "}"
+                "}";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (method == "GET" && path == "/deezer/playlist/908622995") {
+            std::string resp = "{"
+                "\"id\":908622995,"
+                "\"title\":\"Vice City Drive\","
+                "\"picture_xl\":" + lr::json::escape_string(b + "/art/station.png") + ","
+                "\"tracks\":{\"data\":["
+                  "{\"id\":101,\"title\":\"Nightcall\",\"duration\":258,\"link\":\"https://www.deezer.com/track/101\","
+                   "\"artist\":{\"name\":\"Kavinsky\"},\"album\":{\"title\":\"OutRun\",\"cover_xl\":" + lr::json::escape_string(b + "/art/track.png") + "}},"
+                  "{\"id\":102,\"title\":\"Alison\",\"duration\":231,\"link\":\"https://www.deezer.com/track/102\","
+                   "\"artist\":{\"name\":\"Slowdive\"},\"album\":{\"title\":\"Souvlaki\",\"cover_xl\":" + lr::json::escape_string(b + "/art/track.png") + "}}"
+                "]}}";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (method == "GET" && path.rfind("/itunes/lookup?", 0) == 0 &&
+                   path.find("id=1499378115") != std::string::npos) {
+            std::string resp = R"JSON({
+                "resultCount": 2,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionName": "After Hours",
+                        "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg"
+                    },
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackId": 1499378115,
+                        "trackName": "Blinding Lights",
+                        "artistName": "The Weeknd",
+                        "collectionName": "After Hours",
+                        "trackTimeMillis": 200040,
+                        "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg",
+                        "trackViewUrl": "https://music.apple.com/us/album/blinding-lights/1499378108?i=1499378115"
+                    }
+                ]
+            })JSON";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (method == "GET" && path == "/us/playlist/synthwave-nights/pl.u-mock123") {
+            std::string html = "<!doctype html><html><head>"
+                "<script type=\"application/ld+json\">{"
+                "\"@type\":\"MusicPlaylist\","
+                "\"name\":\"Synthwave Nights\","
+                "\"image\":\"https://is1-ssl.mzstatic.com/image/thumb/Pl/100x100bb.jpg\","
+                "\"track\":["
+                  "{\"@type\":\"MusicRecording\",\"name\":\"A Real Hero\",\"duration\":\"PT4M27S\","
+                   "\"byArtist\":[{\"name\":\"College\"},{\"name\":\"Electric Youth\"}],"
+                   "\"url\":\"/us/song/a-real-hero/12345\"},"
+                  "{\"@type\":\"MusicRecording\",\"name\":\"Tech Noir\",\"duration\":\"PT4M57S\","
+                   "\"byArtist\":{\"name\":\"GUNSHIP\"},"
+                   "\"url\":\"https://music.apple.com/us/song/tech-noir/67890\"}"
+                "]}</script></head><body></body></html>";
+            send_response(c, 200, "OK", "text/html; charset=utf-8", html);
+        } else if (method == "GET" && path == "/spotify-embed/track/4cOdK2wGLETKBW3PvgPWqT") {
+            std::string html = "<!doctype html><html><body>"
+                "<script id=\"__NEXT_DATA__\" type=\"application/json\">{"
+                "\"props\":{\"pageProps\":{\"state\":{\"data\":{\"entity\":{"
+                "\"type\":\"track\",\"id\":\"4cOdK2wGLETKBW3PvgPWqT\",\"title\":\"Never Gonna Give You Up\","
+                "\"duration\":213000,"
+                "\"artists\":[{\"name\":\"Rick Astley\"}],"
+                "\"visualIdentity\":{\"image\":[{\"url\":" + lr::json::escape_string(b + "/art/track.png") + ",\"maxWidth\":640}]}"
+                "}}}}}}</script></body></html>";
+            send_response(c, 200, "OK", "text/html; charset=utf-8", html);
+        } else if (method == "GET" && path == "/spotify-embed/playlist/37i9dQZF1DXdLEN7aqioXM") {
+            std::string html = "<!doctype html><html><body>"
+                "<script id=\"__NEXT_DATA__\" type=\"application/json\">{"
+                "\"props\":{\"pageProps\":{\"state\":{\"data\":{\"entity\":{"
+                "\"type\":\"playlist\",\"title\":\"Shoegaze Classics\","
+                "\"coverArt\":{\"sources\":[{\"url\":" + lr::json::escape_string(b + "/art/station.png") + ",\"width\":640}]},"
+                "\"trackList\":["
+                  "{\"uri\":\"spotify:track:spExactOdesli01\",\"title\":\"Nightcall\",\"subtitle\":\"Kavinsky\","
+                   "\"duration\":258000,\"cover_url\":" + lr::json::escape_string(b + "/art/track.png") + "},"
+                  "{\"uri\":\"spotify:track:spNeedYtmSrch02\",\"title\":\"Alison\",\"subtitle\":\"Slowdive\","
+                   "\"duration\":231000,\"cover_url\":" + lr::json::escape_string(b + "/art/track.png") + "}"
+                "]}}}}}}</script></body></html>";
+            send_response(c, 200, "OK", "text/html; charset=utf-8", html);
+        } else if (method == "GET" && path.rfind("/odesli/links?", 0) == 0) {
+            if (path.find("4cOdK2wGLETKBW3PvgPWqT") != std::string::npos) {
+                std::string resp = R"JSON({
+                    "entityUniqueId": "SPOTIFY_SONG::4cOdK2wGLETKBW3PvgPWqT",
+                    "linksByPlatform": {
+                        "youtubeMusic": { "url": "https://music.youtube.com/watch?v=dQw4w9WgXcQ" }
+                    }
+                })JSON";
+                send_response(c, 200, "OK", "application/json", resp);
+            } else if (path.find("spExactOdesli01") != std::string::npos) {
+                std::string resp = R"JSON({
+                    "entityUniqueId": "SPOTIFY_SONG::spExactOdesli01",
+                    "linksByPlatform": {
+                        "youtubeMusic": { "url": "https://music.youtube.com/watch?v=MV_3Dpw-BRY" }
+                    }
+                })JSON";
+                send_response(c, 200, "OK", "application/json", resp);
+            } else if (path.find("tidal.com") != std::string::npos) {
+                std::string resp = "{"
+                    "\"entityUniqueId\":\"TIDAL_SONG::12345678\","
+                    "\"linksByPlatform\":{"
+                      "\"youtubeMusic\":{\"url\":\"https://music.youtube.com/watch?v=gAjR4_CbPpQ\"},"
+                      "\"deezer\":{\"url\":\"https://www.deezer.com/track/3135556\"}"
+                    "}}";
+                send_response(c, 200, "OK", "application/json", resp);
+            } else {
+                send_response(c, 404, "Not Found", "application/json", R"({"code":404})");
+            }
+        } else if (method == "POST" && path == "/ytm/search") {
+            lr::json::Value req_v;
+            std::string q;
+            if (lr::json::parse(body, req_v) && req_v.is_object()) {
+                q = lower_str(req_v.get_str("query"));
+            }
+            if (q.find("alison") != std::string::npos) {
+                // Return multiple candidates: wrong slowed remix, ambient 1h loop, live version, and right studio track
+                std::string resp = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"contents\":["
+                    + make_ytm_item("badSlowed01", "Alison (Slowed + Reverb)", "Slowed Vibes", "4:50") + ","
+                    + make_ytm_item("badAmbient1", "Alison 1 hour sleep music", "Sleep Channel", "60:00") + ","
+                    + make_ytm_item("goodStudio1", "Alison", "Slowdive - Topic", "3:51") + ","
+                    + make_ytm_item("badLiveVer1", "Alison (Live)", "Slowdive", "4:12")
+                    + "]}}]}}}}]}}}";
+                send_response(c, 200, "OK", "application/json", resp);
+            } else {
+                // Only garbage candidates -> match_youtube_video_id() must reject and return empty
+                std::string resp = "{\"contents\":{\"musicShelfRenderer\":{\"contents\":["
+                    + make_ytm_item("badGarb0001", "Completely Different Song", "Random Artist", "3:30") + ","
+                    + make_ytm_item("badGarb0002", "Mystery Track 1 hour rain sounds", "Noise", "60:00")
+                    + "]}}}";
+                send_response(c, 200, "OK", "application/json", resp);
+            }
+        } else if (method == "GET" && path.rfind("/yt/oembed?", 0) == 0) {
+            std::string resp = R"JSON({
+                "title": "Alison",
+                "author_name": "Slowdive - Topic",
+                "thumbnail_url": "https://i.ytimg.com/vi/goodStudio1/hqdefault.jpg"
+            })JSON";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else {
+            send_response(c, 404, "Not Found", "application/json", R"({"detail":"not found"})");
+        }
+    }
+
+    void serve_loop() {
+        while (running_.load()) {
+            SOCKET c = accept(listen_sock_, nullptr, nullptr);
+            if (c == INVALID_SOCKET) {
+                if (!running_.load()) break;
+                continue;
+            }
+            handle_client(c);
+            closesocket(c);
+        }
+    }
+
+    bool wsa_ok_ = false;
+    SOCKET listen_sock_ = INVALID_SOCKET;
+    uint16_t port_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    mutable std::mutex mu_;
+    std::vector<RecordedRequest> requests_;
+};
+
+std::filesystem::path current_exe_path() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    assert(n > 0 && n < MAX_PATH);
+    return std::filesystem::path(std::wstring(buf, n));
+}
+
+void test_direct_resolver_mock_http() {
+    MockDirectServer server;
+    assert(server.start());
+    const auto ep = server.endpoints();
+
+    // 1. Deezer /track/{id}
+    {
+        lr::ResolvedResource res;
+        std::string err;
+        assert(lr::resolve_link_direct("https://www.deezer.com/track/3135556", 50, res, &err, ep));
+        assert(res.tracks.size() == 1);
+        assert(res.tracks[0].title == "Harder, Better, Faster, Stronger");
+        assert(res.tracks[0].artist == "Daft Punk");
+        assert(res.tracks[0].album == "Discovery");
+        assert(res.tracks[0].duration_seconds == 224);
+        assert(res.tracks[0].provider == "deezer");
+        assert(res.tracks[0].cover_url == server.base_url() + "/art/track.png");
+    }
+
+    // 2. Deezer /playlist/{id} (with country prefix + max_tracks cap)
+    {
+        lr::ResolvedResource res;
+        assert(lr::resolve_link_direct("https://www.deezer.com/us/playlist/908622995", 50, res, nullptr, ep));
+        assert(res.title == "Vice City Drive");
+        assert(res.cover_url == server.base_url() + "/art/station.png");
+        assert(res.tracks.size() == 2);
+        assert(res.tracks[0].artist == "Kavinsky" && res.tracks[0].title == "Nightcall");
+        assert(res.tracks[1].artist == "Slowdive" && res.tracks[1].title == "Alison");
+
+        lr::ResolvedResource capped;
+        assert(lr::resolve_link_direct("https://www.deezer.com/us/playlist/908622995", 1, capped, nullptr, ep));
+        assert(capped.tracks.size() == 1);
+    }
+
+    // 3. iTunes /lookup for Apple Music song-in-album (?i=...)
+    {
+        lr::ResolvedResource res;
+        assert(lr::resolve_link_direct("https://music.apple.com/us/album/after-hours/1499378108?i=1499378115", 50, res, nullptr, ep));
+        assert(res.tracks.size() == 1);
+        assert(res.tracks[0].title == "Blinding Lights");
+        assert(res.tracks[0].artist == "The Weeknd");
+        assert(res.tracks[0].album == "After Hours");
+        assert(res.tracks[0].duration_seconds == 200);
+        assert(res.tracks[0].cover_url.find("600x600bb.jpg") != std::string::npos);
+        assert(res.tracks[0].provider == "apple_music");
+    }
+
+    // 4. Apple Music HTML <script type="application/ld+json"> playlist
+    {
+        lr::ResolvedResource res;
+        assert(lr::resolve_link_direct("https://music.apple.com/us/playlist/synthwave-nights/pl.u-mock123", 50, res, nullptr, ep));
+        assert(res.title == "Synthwave Nights");
+        assert(res.cover_url.find("600x600bb.jpg") != std::string::npos);
+        assert(res.tracks.size() == 2);
+        assert(res.tracks[0].title == "A Real Hero");
+        assert(res.tracks[0].artist == "College, Electric Youth");
+        assert(res.tracks[0].duration_seconds == 267); // PT4M27S
+        assert(res.tracks[0].source_url == "https://music.apple.com/us/song/a-real-hero/12345");
+        assert(res.tracks[1].title == "Tech Noir");
+        assert(res.tracks[1].artist == "GUNSHIP");
+        assert(res.tracks[1].duration_seconds == 297); // PT4M57S
+    }
+
+    // 5. Spotify embed HTML <script id="__NEXT_DATA__"> (single track + playlist)
+    {
+        lr::ResolvedResource tr_res;
+        assert(lr::resolve_link_direct("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", 50, tr_res, nullptr, ep));
+        assert(tr_res.tracks.size() == 1);
+        assert(tr_res.tracks[0].title == "Never Gonna Give You Up");
+        assert(tr_res.tracks[0].artist == "Rick Astley");
+        assert(tr_res.tracks[0].duration_seconds == 213);
+        assert(tr_res.tracks[0].source_url == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
+
+        // Exact Odesli match via linksByPlatform.youtubeMusic.url
+        double score = 0.0;
+        std::string vid = lr::match_youtube_video_id(tr_res.tracks[0], ep, &score, nullptr);
+        assert(vid == "dQw4w9WgXcQ");
+        assert(score == 100.0);
+
+        lr::ResolvedResource pl_res;
+        assert(lr::resolve_link_direct("https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM", 50, pl_res, nullptr, ep));
+        assert(pl_res.title == "Shoegaze Classics");
+        assert(pl_res.tracks.size() == 2);
+        assert(pl_res.tracks[0].id == "spExactOdesli01");
+        assert(pl_res.tracks[1].id == "spNeedYtmSrch02");
+    }
+
+    // 6. Tidal via Odesli -> Deezer metadata delegation + direct YouTube Music ID
+    {
+        lr::ResolvedResource tidal_res;
+        assert(lr::resolve_link_direct("https://tidal.com/browse/track/12345678", 50, tidal_res, nullptr, ep));
+        assert(tidal_res.tracks.size() == 1);
+        assert(tidal_res.tracks[0].title == "Harder, Better, Faster, Stronger");
+        assert(tidal_res.tracks[0].youtube_video_id == "gAjR4_CbPpQ");
+        assert(tidal_res.tracks[0].provider == "tidal");
+    }
+
+    // 7. YouTube Music InnerTube WEB_REMIX candidate selection & garbage rejection
+    {
+        lr::ResolvedTrack alison;
+        alison.title = "Alison";
+        alison.artist = "Slowdive";
+        alison.duration_seconds = 231;
+        alison.source_url = "https://open.spotify.com/track/spNeedYtmSrch02"; // Odesli returns 404 -> falls back to InnerTube
+
+        double score = 0.0;
+        std::string vid = lr::match_youtube_video_id(alison, ep, &score, nullptr);
+        assert(vid == "goodStudio1");
+        assert(score >= lr::kTrackMatchThreshold);
+
+        lr::ResolvedTrack garbage;
+        garbage.title = "Mystery Track";
+        garbage.artist = "Unknown Artist";
+        garbage.duration_seconds = 200;
+        double bad_score = -1.0;
+        std::string bad_err;
+        std::string bad_vid = lr::match_youtube_video_id(garbage, ep, &bad_score, &bad_err);
+        assert(bad_vid.empty());
+        assert(bad_score < lr::kTrackMatchThreshold);
+        assert(!bad_err.empty());
+    }
+
+    // 8. YouTube oEmbed resolution
+    {
+        lr::ResolvedResource yt_res;
+        assert(lr::resolve_link_direct("https://youtu.be/goodStudio1", 50, yt_res, nullptr, ep));
+        assert(yt_res.tracks.size() == 1);
+        assert(yt_res.tracks[0].youtube_video_id == "goodStudio1");
+        assert(yt_res.tracks[0].artist == "Slowdive"); // "- Topic" stripped
+        assert(yt_res.tracks[0].title == "Alison");
+    }
+
+    server.stop();
+    std::printf("[PASS] DirectResolver loopback mock HTTP (Deezer, iTunes/Apple ld+json, Spotify __NEXT_DATA__, Odesli, YTM InnerTube)\n");
+}
+
+void test_direct_mode_auto_fallback_and_ytdlp() {
+    // 1. Video ID & playlist URL validation
+    assert(lr::is_valid_youtube_video_id("dQw4w9WgXcQ"));
+    assert(lr::is_valid_youtube_video_id("MV_3Dpw-BRY"));
+    assert(!lr::is_valid_youtube_video_id(""));
+    assert(!lr::is_valid_youtube_video_id("short"));
+    assert(!lr::is_valid_youtube_video_id("toolong12345"));
+    assert(!lr::is_valid_youtube_video_id("bad;whoami!"));
+    assert(!lr::is_valid_youtube_video_id("bad space12"));
+    assert(lr::extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123") == "dQw4w9WgXcQ");
+    assert(lr::extract_youtube_video_id("https://youtu.be/MV_3Dpw-BRY?t=42") == "MV_3Dpw-BRY");
+    assert(lr::extract_youtube_video_id("https://www.youtube.com/shorts/goodStudio1") == "goodStudio1");
+    assert(lr::is_youtube_playlist_url("https://music.youtube.com/playlist?list=PL12345_abc"));
+    assert(lr::is_youtube_playlist_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345"));
+    assert(!lr::is_youtube_playlist_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    assert(!lr::is_youtube_playlist_url("https://example.com/playlist?list=PL12345"));
+
+    const auto self_exe = current_exe_path();
+    auto tmp_dir = std::filesystem::temp_directory_path() / "lr_test_direct_fallback";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 2. download_youtube_audio_ytdlp strictly rejects invalid/injection video IDs before launching any process
+    {
+        std::atomic<bool> running{true};
+        std::filesystem::path out_file;
+        std::string err;
+        for (const char* bad_id : { "", "short", "bad&calc.exe", "../etc/pass", "1234567890!" }) {
+            assert(!lr::download_youtube_audio_ytdlp(self_exe, bad_id, tmp_dir / "bad_out", running, out_file, &err));
+            assert(out_file.empty());
+        }
+    }
+
+    // 3. download_youtube_audio_ytdlp graceful cancellation kills child cleanly when running -> false
+    {
+        std::atomic<bool> running{true};
+        std::thread stopper([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            running.store(false);
+        });
+        std::filesystem::path out_file;
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        bool ok = lr::download_youtube_audio_ytdlp(self_exe, "sleepTest01", tmp_dir / "cancelled_track", running, out_file, &err);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        stopper.join();
+        assert(!ok);
+        assert(out_file.empty());
+        assert(elapsed_ms < 4000);
+    }
+
+    // 4. resolve_yt_playlist_ytdlp via PE helper + pipe read
+    {
+        std::atomic<bool> running{true};
+        lr::ResolvedResource pl;
+        std::string err;
+        assert(lr::resolve_yt_playlist_ytdlp(self_exe, "https://music.youtube.com/playlist?list=PLMock123",
+                                             10, running, pl, &err));
+        assert(pl.title == "Mock YT Playlist");
+        assert(pl.tracks.size() == 1); // [Deleted video] skipped
+        assert(pl.tracks[0].youtube_video_id == "goodStudio1");
+        assert(pl.tracks[0].artist == "Slowdive");
+        assert(pl.tracks[0].title == "Alison");
+    }
+
+    // 5. find_ytdlp_executable checks configured path, mod_dir/tools/yt-dlp.exe, and mod_dir/yt-dlp.exe
+    {
+        auto fake_mod = tmp_dir / "fake_mod";
+        std::filesystem::create_directories(fake_mod / "tools", ec);
+        auto tools_yt = fake_mod / "tools" / "yt-dlp.exe";
+        { std::ofstream f(tools_yt, std::ios::binary); f << "MZ"; }
+        assert(lr::find_ytdlp_executable("", fake_mod) == tools_yt);
+        assert(lr::find_ytdlp_executable(lr::wide_to_utf8(self_exe.wstring()), fake_mod) == self_exe);
+    }
+
+    // 6. End-to-end SabrinaSync "auto" fallback when backend returns 503 -> Direct Mode
+    MockDirectServer server;
+    assert(server.start());
+
+    auto st_dir = tmp_dir / "Shoegaze FM";
+    std::filesystem::create_directories(st_dir, ec);
+    {
+        std::ofstream lf(st_dir / "links.txt", std::ios::binary);
+        lf << "https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM\n";
+    }
+
+    std::vector<std::pair<int, std::filesystem::path>> ready_tracks;
+    std::mutex ready_mu;
+
+    lr::SabrinaSync sync;
+    lr::SyncConfig cfg;
+    cfg.enabled = true;
+    cfg.mode = "auto";
+    cfg.backend_url = server.base_url(); // /api/health returns 503 -> triggers fallback!
+    cfg.ytdlp_path = lr::wide_to_utf8(self_exe.wstring());
+    cfg.mod_dir = tmp_dir;
+    cfg.direct_endpoints = server.endpoints();
+    cfg.max_tracks_per_link = 50;
+
+    sync.configure(cfg, [&](int station_idx, const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> lk(ready_mu);
+        ready_tracks.emplace_back(station_idx, path);
+    });
+    sync.set_stations({ lr::SyncStation{3, st_dir, "Shoegaze FM"} });
+
+    std::atomic<bool> running_flag{true};
+    int dl1 = sync.sync_once(running_flag);
+    assert(dl1 == 2);
+    assert(ready_tracks.size() == 2);
+    assert(server.count_path_prefix("GET", "/api/health") == 1);
+
+    const auto& red = tiny_red_png();
+    const auto& blue = tiny_blue_png();
+    bool saw_nightcall = false, saw_alison = false;
+    for (const auto& [sidx, p] : ready_tracks) {
+        assert(sidx == 3);
+        assert(std::filesystem::is_regular_file(p));
+        assert(p.parent_path().filename() == "stream_cache");
+        // Per-track sidecar cover downloaded alongside audio and resolved by extract_track_cover_bytes()
+        auto sidecar = p;
+        sidecar.replace_extension(L".jpg");
+        assert(std::filesystem::is_regular_file(sidecar));
+        assert(lr::extract_track_cover_bytes(p, st_dir) == red);
+
+        std::string payload = read_file_bytes(p);
+        if (p.filename() == "Kavinsky - Nightcall.m4a") {
+            assert(payload == "MOCK_M4A_AUDIO_MV_3Dpw-BRY");
+            saw_nightcall = true;
+        } else if (p.filename() == "Slowdive - Alison.m4a") {
+            assert(payload == "MOCK_M4A_AUDIO_goodStudio1");
+            saw_alison = true;
+        } else {
+            assert(false && "Unexpected Direct Mode downloaded filename");
+        }
+    }
+    assert(saw_nightcall && saw_alison);
+
+    // Station icon.jpg downloaded from playlist cover
+    assert(std::filesystem::is_regular_file(st_dir / "icon.jpg"));
+    assert(read_file_bytes(st_dir / "icon.jpg") ==
+           std::string(reinterpret_cast<const char*>(blue.data()), blue.size()));
+
+    // Second sync_once in mode="direct": skips /api/health completely AND downloads 0 already-cached tracks!
+    server.clear_requests();
+    cfg.mode = "direct";
+    sync.configure(cfg, [&](int station_idx, const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> lk(ready_mu);
+        ready_tracks.emplace_back(station_idx, path);
+    });
+    int dl2 = sync.sync_once(running_flag);
+    assert(dl2 == 0);
+    assert(ready_tracks.size() == 2);
+    assert(server.count_path_prefix("GET", "/api/health") == 0);
+
+    server.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[PASS] Direct Mode E2E (auto fallback on 503, yt-dlp validation/cancel/playlist, sidecar art, zero re-DL)\n");
+}
+
+// Self-mocking PE helper mode so tests exercise real CreateProcessW(ytdlp_exe, ...) without cmd.exe
+int maybe_run_mock_ytdlp(int argc, char** argv) {
+    if (argc < 2) return -1;
+    std::string first = argv[1];
+    if (first == "--no-playlist") {
+        std::string out_tmpl;
+        std::string url = argv[argc - 1];
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "-o") {
+                out_tmpl = argv[i + 1];
+            }
+        }
+        std::string vid = lr::extract_youtube_video_id(url);
+        if (vid == "sleepTest01") {
+            for (int i = 0; i < 200; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return 1;
+        }
+        if (out_tmpl.empty() || !lr::is_valid_youtube_video_id(vid)) return 2;
+        const std::string marker = ".%(ext)s";
+        size_t pos = out_tmpl.rfind(marker);
+        if (pos == std::string::npos) return 3;
+        std::string dest = out_tmpl.substr(0, pos) + ".m4a";
+        std::ofstream f(std::filesystem::path(lr::utf8_to_wide(dest)), std::ios::binary | std::ios::trunc);
+        if (!f) return 4;
+        f << "MOCK_M4A_AUDIO_" << vid;
+        return 0;
+    }
+    if (first == "--flat-playlist") {
+        std::printf(
+            "{\"title\":\"Mock YT Playlist\",\"entries\":["
+            "{\"id\":\"goodStudio1\",\"title\":\"Alison\",\"uploader\":\"Slowdive - Topic\",\"duration\":231},"
+            "{\"id\":\"deletedVid1\",\"title\":\"[Deleted video]\",\"uploader\":\"Nobody\",\"duration\":0}"
+            "]}\n");
+        std::fflush(stdout);
+        return 0;
+    }
+    return -1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    int mock_rc = maybe_run_mock_ytdlp(argc, argv);
+    if (mock_rc >= 0) return mock_rc;
+
     test_hash_and_sha256();
     test_ring_buffer();
     test_audio_decoder_and_loudness();
@@ -1024,6 +1958,10 @@ int main() {
     test_links_and_platform_classification();
     test_synced_store_and_sanitize_filename();
     test_http_client_and_sabrina_sync_e2e();
+    test_track_matcher();
+    test_per_track_sidecar_cover();
+    test_direct_resolver_mock_http();
+    test_direct_mode_auto_fallback_and_ytdlp();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

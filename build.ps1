@@ -36,6 +36,8 @@ $cppSources = @(
     "src\input.cpp",
     "src\hud_overlay.cpp",
     "src\http_client.cpp",
+    "src\track_matcher.cpp",
+    "src\direct_resolver.cpp",
     "src\sabrina_sync.cpp",
     "src\station_manager.cpp"
 ) | ForEach-Object { Join-Path $root $_ }

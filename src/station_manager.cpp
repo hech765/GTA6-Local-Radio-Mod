@@ -187,13 +187,20 @@ void StationManager::ensure_default_files() {
               << "rescan_key = F9\n"
               << "controller_wheel_skip = true\n\n"
               << "[streaming]\n"
-              << "# Sync Spotify, Apple Music, YouTube Music, Deezer, and Tidal links via Sabrina Listens\n"
+              << "# Sync Spotify, Apple Music, YouTube Music, YouTube, Deezer, and Tidal links\n"
               << "# Put one track, album, or playlist URL per line in stations\\<StationName>\\links.txt\n"
               << "enabled = true\n"
+              << "# Sync mode:\n"
+              << "#   auto    = use Sabrina Listens backend if running, else built-in Direct Zero-Server mode (default)\n"
+              << "#   direct  = always use built-in Direct Zero-Server mode (uses tools\\yt-dlp.exe, no server needed)\n"
+              << "#   sabrina = only use Sabrina Listens backend at backend_url\n"
+              << "mode = auto\n"
+              << "# Optional path to yt-dlp.exe (leave blank to auto-detect tools\\yt-dlp.exe, yt-dlp.exe, or PATH)\n"
+              << "ytdlp_path = \n"
               << "backend_url = http://127.0.0.1:8000\n"
-              << "# Supported formats: mp3, flac, m4a, aac, original\n"
+              << "# Supported formats (Sabrina backend): mp3, flac, m4a, aac, original\n"
               << "format = mp3\n"
-              << "# Bitrate for mp3: 320, 256, or 192\n"
+              << "# Bitrate for mp3 (Sabrina backend): 320, 256, or 192\n"
               << "quality = 320\n"
               << "max_tracks_per_link = 50\n"
               << "# Optional X-Chords-Session (8-64 chars of A-Za-z0-9_-); auto-generated if empty\n"
@@ -243,6 +250,9 @@ void StationManager::load_config() {
     cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", true);
 
     cfg_.streaming.enabled = parse_bool(ini, "streaming.enabled", true);
+    cfg_.streaming.mode = to_lower_ascii(parse_str(ini, "streaming.mode", "auto"));
+    cfg_.streaming.ytdlp_path = parse_str(ini, "streaming.ytdlp_path", "");
+    cfg_.streaming.mod_dir = base_dir_;
     cfg_.streaming.backend_url = parse_str(ini, "streaming.backend_url", "http://127.0.0.1:8000");
     cfg_.streaming.format = parse_str(ini, "streaming.format", "mp3");
     cfg_.streaming.quality_kbps = parse_int(ini, "streaming.quality", 320, 64, 1411);
@@ -564,7 +574,8 @@ void StationManager::start(uintptr_t game_image) {
         });
         sabrina_sync_.set_stations(std::move(sync_stations));
         if (sabrina_sync_.start()) {
-            Logger::write("stream: SabrinaSync started (backend=%s, format=%s, quality=%d)",
+            Logger::write("stream: SabrinaSync started (mode=%s, backend=%s, format=%s, quality=%d)",
+                          cfg_.streaming.mode.c_str(),
                           cfg_.streaming.backend_url.c_str(),
                           cfg_.streaming.format.c_str(),
                           cfg_.streaming.quality_kbps);

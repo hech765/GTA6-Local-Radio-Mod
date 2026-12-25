@@ -21,6 +21,9 @@ struct WinHttpApi {
     decltype(&WinHttpCloseHandle) close_handle = nullptr;
     decltype(&WinHttpSetTimeouts) set_timeouts = nullptr;
     decltype(&WinHttpCrackUrl) crack_url = nullptr;
+    decltype(&WinHttpSetOption) set_option = nullptr;
+    decltype(&WinHttpQueryOption) query_option = nullptr;
+    decltype(&WinHttpAddRequestHeaders) add_headers = nullptr;
     bool ready = false;
 
     static WinHttpApi& get() {
@@ -47,6 +50,9 @@ struct WinHttpApi {
         close_handle  = load_proc<decltype(close_handle)>(mod, "WinHttpCloseHandle");
         set_timeouts  = load_proc<decltype(set_timeouts)>(mod, "WinHttpSetTimeouts");
         crack_url     = load_proc<decltype(crack_url)>(mod, "WinHttpCrackUrl");
+        set_option    = load_proc<decltype(set_option)>(mod, "WinHttpSetOption");
+        query_option  = load_proc<decltype(query_option)>(mod, "WinHttpQueryOption");
+        add_headers   = load_proc<decltype(add_headers)>(mod, "WinHttpAddRequestHeaders");
         ready = open && connect && open_req && send_req && recv_resp &&
                 query_headers && query_avail && read_data && close_handle && set_timeouts && crack_url;
     }
@@ -102,6 +108,51 @@ bool is_loopback_host(const std::wstring& host) {
     return host == L"127.0.0.1" || host == L"localhost" || host == L"::1" || host == L"[::1]";
 }
 
+void configure_request_options(const WinHttpApi& api, HINTERNET req_h, bool enable_decompression) {
+    if (!api.set_option) return;
+    DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    api.set_option(req_h, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
+    if (enable_decompression) {
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+        constexpr DWORD kOptDecompression = 118;
+#else
+        constexpr DWORD kOptDecompression = WINHTTP_OPTION_DECOMPRESSION;
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_ALL
+        constexpr DWORD kDecompAll = 0x00000003;
+#else
+        constexpr DWORD kDecompAll = WINHTTP_DECOMPRESSION_FLAG_ALL;
+#endif
+        DWORD decomp = kDecompAll;
+        api.set_option(req_h, kOptDecompression, &decomp, sizeof(decomp));
+    }
+}
+
+void apply_extra_headers(const WinHttpApi& api,
+                         HINTERNET req_h,
+                         const std::string& extra_headers,
+                         std::wstring& fallback_wheaders) {
+    if (extra_headers.empty()) return;
+    if (!api.add_headers) {
+        fallback_wheaders = utf8_to_wide(extra_headers);
+        return;
+    }
+    size_t pos = 0;
+    while (pos < extra_headers.size()) {
+        size_t nl = extra_headers.find('\n', pos);
+        std::string line = (nl == std::string::npos)
+            ? extra_headers.substr(pos)
+            : extra_headers.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? extra_headers.size() : (nl + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        line = trim(std::move(line));
+        if (line.empty() || line.find(':') == std::string::npos) continue;
+        std::wstring wline = utf8_to_wide(line);
+        api.add_headers(req_h, wline.c_str(), static_cast<DWORD>(wline.size()),
+                        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+}
+
 } // namespace
 
 Response request(const std::string& method,
@@ -128,13 +179,17 @@ Response request(const std::string& method,
 
     std::wstring wmethod = utf8_to_wide(method);
     DWORD flags = u.is_https ? WINHTTP_FLAG_SECURE : 0;
+    LPCWSTR accept_types[] = { L"*/*", nullptr };
     HandleGuard req(api.open_req(conn.h, wmethod.c_str(), u.path.c_str(), nullptr,
-                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+                                 WINHTTP_NO_REFERER, accept_types, flags));
     if (!req.h) { resp.error = "WinHttpOpenRequest failed"; return resp; }
 
-    std::wstring wheaders = utf8_to_wide(extra_headers);
-    LPCWSTR hdr_ptr = wheaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wheaders.c_str();
-    DWORD hdr_len = wheaders.empty() ? 0 : static_cast<DWORD>(wheaders.size());
+    configure_request_options(api, req.h, true);
+
+    std::wstring fallback_wheaders;
+    apply_extra_headers(api, req.h, extra_headers, fallback_wheaders);
+    LPCWSTR hdr_ptr = fallback_wheaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : fallback_wheaders.c_str();
+    DWORD hdr_len = fallback_wheaders.empty() ? 0 : static_cast<DWORD>(fallback_wheaders.size());
 
     LPVOID body_ptr = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
     DWORD body_len = static_cast<DWORD>(body.size());
@@ -143,6 +198,18 @@ Response request(const std::string& method,
         !api.recv_resp(req.h, nullptr)) {
         resp.error = "HTTP request failed (err " + std::to_string(GetLastError()) + ")";
         return resp;
+    }
+
+    if (api.query_option) {
+        DWORD final_len = 0;
+        api.query_option(req.h, WINHTTP_OPTION_URL, nullptr, &final_len);
+        if (final_len > sizeof(wchar_t)) {
+            std::wstring final_w(final_len / sizeof(wchar_t), L'\0');
+            if (api.query_option(req.h, WINHTTP_OPTION_URL, final_w.data(), &final_len)) {
+                while (!final_w.empty() && final_w.back() == L'\0') final_w.pop_back();
+                resp.final_url = wide_to_utf8(final_w);
+            }
+        }
     }
 
     DWORD status = 0, status_sz = sizeof(status);
@@ -210,13 +277,17 @@ bool download_to_file(const std::string& url,
     if (!conn.h) return set_err("WinHttpConnect failed");
 
     DWORD flags = u.is_https ? WINHTTP_FLAG_SECURE : 0;
+    LPCWSTR accept_types[] = { L"*/*", nullptr };
     HandleGuard req(api.open_req(conn.h, L"GET", u.path.c_str(), nullptr,
-                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+                                 WINHTTP_NO_REFERER, accept_types, flags));
     if (!req.h) return set_err("WinHttpOpenRequest failed");
 
-    std::wstring wheaders = utf8_to_wide(extra_headers);
-    LPCWSTR hdr_ptr = wheaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wheaders.c_str();
-    DWORD hdr_len = wheaders.empty() ? 0 : static_cast<DWORD>(wheaders.size());
+    configure_request_options(api, req.h, false);
+
+    std::wstring fallback_wheaders;
+    apply_extra_headers(api, req.h, extra_headers, fallback_wheaders);
+    LPCWSTR hdr_ptr = fallback_wheaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : fallback_wheaders.c_str();
+    DWORD hdr_len = fallback_wheaders.empty() ? 0 : static_cast<DWORD>(fallback_wheaders.size());
 
     if (!api.send_req(req.h, hdr_ptr, hdr_len, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !api.recv_resp(req.h, nullptr)) {

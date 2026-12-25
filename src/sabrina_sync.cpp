@@ -118,6 +118,36 @@ std::string normalize_base_url(std::string url) {
     return url;
 }
 
+std::string normalize_sync_mode(const std::string& raw) {
+    std::string m = to_lower_ascii(trim(raw));
+    if (m == "direct" || m == "sabrina" || m == "auto") return m;
+    return "auto";
+}
+
+bool track_sidecar_cover_exists(const std::filesystem::path& audio_path) {
+    static constexpr const wchar_t* kExts[] = { L".jpg", L".jpeg", L".png" };
+    std::error_code ec;
+    for (const wchar_t* ext : kExts) {
+        auto p = audio_path;
+        p.replace_extension(ext);
+        if (std::filesystem::is_regular_file(p, ec)) return true;
+    }
+    return false;
+}
+
+bool cached_audio_stem_exists(const std::filesystem::path& stem_path) {
+    static constexpr const wchar_t* kExts[] = {
+        L".m4a", L".mp3", L".opus", L".ogg", L".flac", L".wav", L".aac"
+    };
+    std::error_code ec;
+    for (const wchar_t* ext : kExts) {
+        auto p = stem_path;
+        p += ext;
+        if (std::filesystem::exists(p, ec)) return true;
+    }
+    return false;
+}
+
 std::string sanitize_audio_ext(const std::string& raw_fmt, const std::string& fallback_fmt) {
     auto pick = [](const std::string& in) -> std::string {
         std::string f = to_lower_ascii(trim(in));
@@ -445,13 +475,15 @@ SabrinaSync::~SabrinaSync() {
 void SabrinaSync::configure(const SyncConfig& cfg, TrackReadyCallback on_track_ready) {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_ = cfg;
+    cfg_.mode = normalize_sync_mode(cfg_.mode);
     cfg_.backend_url = normalize_base_url(cfg_.backend_url);
-    if (cfg_.backend_url.empty()) cfg_.backend_url = "http://127.0.0.1:8000";
+    cfg_.ytdlp_path = trim(cfg_.ytdlp_path);
     cfg_.batch_size = std::clamp(cfg_.batch_size > 0 ? cfg_.batch_size : 3, 1, 8);
     cfg_.poll_interval_ms = std::clamp(cfg_.poll_interval_ms > 0 ? cfg_.poll_interval_ms : 500, 10, 10000);
     cfg_.job_timeout_ms = std::clamp(cfg_.job_timeout_ms > 0 ? cfg_.job_timeout_ms : 180000, 5000, 600000);
     session_id_ = is_valid_session_id(cfg_.session_id) ? cfg_.session_id : generate_session_id();
     on_track_ready_ = std::move(on_track_ready);
+    logged_missing_ytdlp_.store(false, std::memory_order_relaxed);
 }
 
 void SabrinaSync::set_stations(std::vector<SyncStation> stations) {
@@ -490,8 +522,8 @@ bool SabrinaSync::start() {
     running_.store(true, std::memory_order_relaxed);
     ++sync_gen_;
     worker_ = std::thread([this]() { worker_loop(); });
-    Logger::write("sabrina: background sync worker started (backend=%s, format=%s/%d, session=%s)",
-                  cfg_.backend_url.c_str(), cfg_.format.c_str(), cfg_.quality_kbps, session_id_.c_str());
+    Logger::write("sabrina: background sync worker started (mode=%s, backend=%s, format=%s/%d, session=%s)",
+                  cfg_.mode.c_str(), cfg_.backend_url.c_str(), cfg_.format.c_str(), cfg_.quality_kbps, session_id_.c_str());
     return true;
 }
 
@@ -543,19 +575,25 @@ void SabrinaSync::worker_loop() {
 }
 
 bool SabrinaSync::check_backend_health(const std::string& base_url,
-                                       const std::string& session_id) const {
+                                       const std::string& session_id,
+                                       int timeout_ms,
+                                       bool log_failure) const {
     std::string headers = "X-Chords-Session: " + session_id + "\r\n";
-    auto resp = http::request("GET", base_url + "/api/health", {}, headers, 5000);
+    auto resp = http::request("GET", base_url + "/api/health", {}, headers, timeout_ms);
     if (!resp.ok()) {
-        Logger::write("sabrina: backend health check failed at %s (%s, HTTP %d) — offline cached tracks remain playable",
-                      base_url.c_str(), resp.error.c_str(), resp.status_code);
+        if (log_failure) {
+            Logger::write("sabrina: backend health check failed at %s (%s, HTTP %d) — offline cached tracks remain playable",
+                          base_url.c_str(), resp.error.c_str(), resp.status_code);
+        }
         return false;
     }
     json::Value v;
     if (json::parse(resp.body, v) && v.is_object()) {
         std::string status = v.get_str("status");
         if (!status.empty() && to_lower_ascii(status) != "ok") {
-            Logger::write("sabrina: backend reported unhealthy status '%s'", status.c_str());
+            if (log_failure) {
+                Logger::write("sabrina: backend reported unhealthy status '%s'", status.c_str());
+            }
             return false;
         }
     }
@@ -578,6 +616,21 @@ void SabrinaSync::maybe_download_station_cover(const SyncStation& st,
     }
 }
 
+void SabrinaSync::maybe_download_track_cover(const std::filesystem::path& audio_path,
+                                             const std::string& cover_url,
+                                             const std::atomic<bool>& running_flag) const {
+    if (audio_path.empty() || cover_url.empty() || !running_flag.load(std::memory_order_relaxed)) return;
+    if (track_sidecar_cover_exists(audio_path)) return;
+
+    std::string lower = to_lower_ascii(cover_url);
+    if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) return;
+
+    auto dest = audio_path;
+    dest.replace_extension(L".jpg");
+    std::string err;
+    http::download_to_file(cover_url, dest, {}, running_flag, 10000, &err);
+}
+
 int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
     SyncConfig cfg;
     std::string session_id;
@@ -595,7 +648,7 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
         return 0;
     }
 
-    // Zero network overhead check: ensure at least one station has valid links before touching winhttp.dll
+    // Zero network overhead check: ensure at least one station has valid links before touching winhttp.dll or yt-dlp
     std::vector<SyncStation> active_stations;
     for (const auto& st : stations) {
         if (station_has_stream_links(st.dir)) {
@@ -606,19 +659,182 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
         return 0;
     }
 
-    std::string base_url = normalize_base_url(cfg.backend_url);
-    if (base_url.empty()) return 0;
+    const std::string mode = normalize_sync_mode(cfg.mode);
+    const std::string base_url = normalize_base_url(cfg.backend_url);
+    bool use_direct = false;
 
-    if (!check_backend_health(base_url, session_id)) {
-        return 0;
+    if (mode == "direct") {
+        use_direct = true;
+    } else if (mode == "sabrina") {
+        if (base_url.empty()) {
+            Logger::write("sabrina: mode=sabrina requires a non-empty backend_url");
+            return 0;
+        }
+        if (!check_backend_health(base_url, session_id, 5000, true)) {
+            return 0;
+        }
+        use_direct = false;
+    } else {
+        // "auto": use Sabrina Listens backend if reachable quickly (~1.5s), else fall back to Direct Zero-Server mode
+        if (!base_url.empty() && check_backend_health(base_url, session_id, 1500, false)) {
+            use_direct = false;
+        } else {
+            use_direct = true;
+            Logger::write("stream: using Direct Zero-Server mode (Sabrina backend not active at %s)",
+                          base_url.empty() ? "<none>" : base_url.c_str());
+        }
     }
 
     int total_downloaded = 0;
+    if (use_direct) {
+        auto ytdlp_exe = find_ytdlp_executable(cfg.ytdlp_path, cfg.mod_dir);
+        if (ytdlp_exe.empty()) {
+            if (!logged_missing_ytdlp_.exchange(true, std::memory_order_relaxed)) {
+                Logger::write("stream: Direct Mode requires yt-dlp.exe (not found in tools\\yt-dlp.exe, mod folder, or PATH) — run Install-Local-Radio.cmd to install it automatically; offline cached tracks remain playable");
+            }
+            return 0;
+        }
+        logged_missing_ytdlp_.store(false, std::memory_order_relaxed);
+        for (const auto& st : active_stations) {
+            if (!running_flag.load(std::memory_order_relaxed)) break;
+            total_downloaded += sync_station_direct(st, cfg, ytdlp_exe, cb, running_flag);
+        }
+        return total_downloaded;
+    }
+
     for (const auto& st : active_stations) {
         if (!running_flag.load(std::memory_order_relaxed)) break;
         total_downloaded += sync_station(st, cfg, base_url, session_id, cb, running_flag);
     }
     return total_downloaded;
+}
+
+int SabrinaSync::sync_station_direct(const SyncStation& st,
+                                     const SyncConfig& cfg,
+                                     const std::filesystem::path& ytdlp_exe,
+                                     const TrackReadyCallback& cb,
+                                     const std::atomic<bool>& running_flag) const {
+    auto links = parse_links_file(st.dir / L"links.txt");
+    if (links.empty()) return 0;
+
+    SyncedTrackStore store;
+    store.load(st.dir / L".sabrina_synced.tsv");
+
+    const int max_tracks_int = (cfg.max_tracks_per_link > 0) ? cfg.max_tracks_per_link : 10000;
+    const size_t max_tracks = static_cast<size_t>(max_tracks_int);
+
+    std::unordered_set<std::string> seen_keys;
+    int downloaded = 0;
+
+    for (const auto& link : links) {
+        if (!running_flag.load(std::memory_order_relaxed)) break;
+
+        Logger::write("direct[%s]: resolving %s link %s",
+                      st.name.c_str(), platform_name(link.platform), link.url.c_str());
+
+        ResolvedResource res;
+        std::string res_err;
+        bool resolved = false;
+
+        if ((link.platform == LinkPlatform::YouTube || link.platform == LinkPlatform::YouTubeMusic) &&
+            is_youtube_playlist_url(link.url)) {
+            resolved = resolve_yt_playlist_ytdlp(ytdlp_exe, link.url, max_tracks_int, running_flag, res, &res_err);
+            if (!resolved && !extract_youtube_video_id(link.url).empty()) {
+                res = ResolvedResource{};
+                res_err.clear();
+                resolved = resolve_link_direct(link.url, max_tracks_int, res, &res_err, cfg.direct_endpoints);
+            }
+        } else {
+            resolved = resolve_link_direct(link.url, max_tracks_int, res, &res_err, cfg.direct_endpoints);
+        }
+
+        if (!resolved || res.tracks.empty()) {
+            Logger::write("direct[%s]: failed to resolve %s (%s)",
+                          st.name.c_str(), link.url.c_str(),
+                          res_err.empty() ? "no tracks found" : res_err.c_str());
+            continue;
+        }
+
+        std::string station_cover = res.cover_url;
+        if (station_cover.empty() && !res.tracks[0].cover_url.empty()) {
+            station_cover = res.tracks[0].cover_url;
+        }
+        if (!station_cover.empty()) {
+            maybe_download_station_cover(st, station_cover, running_flag);
+        }
+
+        size_t inspect_limit = std::min(res.tracks.size(), max_tracks);
+        for (size_t i = 0; i < inspect_limit && running_flag.load(std::memory_order_relaxed); ++i) {
+            const auto& tr = res.tracks[i];
+
+            std::string prov = !tr.provider.empty() ? tr.provider : platform_name(link.platform);
+            std::string tid = !tr.id.empty() ? tr.id
+                            : (!tr.youtube_video_id.empty() ? tr.youtube_video_id
+                            : (!tr.source_url.empty() ? tr.source_url
+                            : (tr.artist + " - " + tr.title)));
+            if (tid.empty()) continue;
+
+            std::string sync_key = sanitize_tsv_field(to_lower_ascii(prov) + ":" + tid);
+            if (store.is_synced(sync_key, st.dir)) {
+                continue;
+            }
+            if (!seen_keys.insert(sync_key).second) {
+                continue;
+            }
+
+            double match_score = 0.0;
+            std::string match_err;
+            std::string video_id = match_youtube_video_id(tr, cfg.direct_endpoints, &match_score, &match_err);
+            if (!running_flag.load(std::memory_order_relaxed)) break;
+            if (video_id.empty()) {
+                Logger::write("direct[%s]: skipping '%s - %s' (no confident match: %s)",
+                              st.name.c_str(), tr.artist.c_str(), tr.title.c_str(),
+                              match_err.empty() ? "below threshold" : match_err.c_str());
+                continue;
+            }
+
+            std::string title = tr.title.empty() ? video_id : tr.title;
+            std::string label = tr.artist.empty() ? title : (tr.artist + " - " + title);
+            std::string stem = sanitize_filename(label, 120);
+
+            std::filesystem::path cache_dir = st.dir / L"stream_cache";
+            std::error_code ec;
+            std::filesystem::create_directories(cache_dir, ec);
+
+            std::filesystem::path stem_path = cache_dir / utf8_to_wide(stem);
+            if (cached_audio_stem_exists(stem_path)) {
+                stem_path = cache_dir / utf8_to_wide(stem + "_" + hex8(joaat(sync_key)));
+            }
+
+            std::filesystem::path downloaded_path;
+            std::string dl_err;
+            if (!download_youtube_audio_ytdlp(ytdlp_exe, video_id, stem_path, running_flag, downloaded_path, &dl_err)) {
+                Logger::write("direct[%s]: yt-dlp download failed for '%s' (%s): %s",
+                              st.name.c_str(), label.c_str(), video_id.c_str(), dl_err.c_str());
+                continue;
+            }
+
+            // Best-effort per-track album art sidecar (<stem>.jpg) before firing on_track_ready
+            const std::string& track_cover = !tr.cover_url.empty() ? tr.cover_url : res.cover_url;
+            if (!track_cover.empty()) {
+                maybe_download_track_cover(downloaded_path, track_cover, running_flag);
+            }
+
+            std::filesystem::path rel = std::filesystem::path(L"stream_cache") / downloaded_path.filename();
+            store.record(sync_key, rel);
+            ++downloaded;
+            Logger::write("direct[%s]: ready '%s' (yt=%s, score=%.0f)",
+                          st.name.c_str(),
+                          wide_to_utf8(downloaded_path.filename().wstring()).c_str(),
+                          video_id.c_str(),
+                          match_score);
+            if (cb) {
+                cb(st.station_idx, downloaded_path);
+            }
+        }
+    }
+
+    return downloaded;
 }
 
 int SabrinaSync::sync_station(const SyncStation& st,
