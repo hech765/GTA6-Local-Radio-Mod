@@ -36,13 +36,23 @@ std::string extract_youtube_video_id(const std::string& url);
 // (or `/playlist` path).
 bool is_youtube_playlist_url(const std::string& url);
 
-// Resolve a public Spotify, Apple Music, Deezer, Tidal, or YouTube/YT Music link into track metadata
-// with zero backend server, zero API keys, and zero cookies.
+// Resolve a public Spotify, Apple Music, Deezer, Tidal, Qobuz, or YouTube/YT Music link into track
+// metadata with zero backend server, zero API keys, and zero cookies.
 bool resolve_link_direct(const std::string& url,
                          int max_tracks,
                          ResolvedResource& out,
                          std::string* out_err = nullptr,
                          const DirectEndpoints& ep = {});
+
+// Resolve a Plex server link (plex://playlist|album|track|artist/<id>, direct server URL,
+// or Plex Web URL) into tracks with direct audio stream URLs (no yt-dlp required).
+bool resolve_plex_direct(const std::string& url,
+                         const std::string& configured_plex_url,
+                         const std::string& configured_plex_token,
+                         int max_tracks,
+                         ResolvedResource& out,
+                         std::string* out_err = nullptr,
+                         std::string* out_effective_token = nullptr);
 
 // Match a ResolvedTrack to an exact 11-character YouTube video ID via:
 //  1) Existing valid `track.youtube_video_id` (score 100.0)

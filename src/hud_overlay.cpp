@@ -2,15 +2,99 @@
 
 #include <objidl.h>
 #include <gdiplus.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 
 namespace lr {
 namespace {
 
 using namespace Gdiplus;
+
+// ---- VISE in-frame UI bridge (vise_luau_ui_bridge_v1) ----
+// When VISE is installed with enable_overlay=true, it passes its per-frame ImGui draw
+// bridge to plugins exporting vise_luau_set_ui_bridge / vise_luau_dispatch_ui.
+// We draw our frameless progress & volume bars right into the game frame (so Game Bar,
+// ShadowPlay, and OBS Game Capture record them cleanly) and chain calls to any other
+// loaded VISE plugins so nothing else breaks.
+struct ViseUiBridge {
+    uint32_t size;
+    void* ctx;
+    void* begin_window; void* end_window; void* text; void* button; void* checkbox;
+    void* slider_float; void* slider_int; void* separator; void* same_line;
+    void* push_color; void* pop_color;
+    void(__cdecl* draw_rect)(void*, float, float, float, float, float, float, float, float, float);
+    void(__cdecl* draw_text)(void*, float, float, const char*, float, float, float, float);
+    void(__cdecl* draw_line)(void*, float, float, float, float, float, float, float, float, float);
+    int(__cdecl* draw_image)(void*, const char*, float, float, float, float, float, float, float, float);
+    uint32_t(__cdecl* load_font)(void*, const char*, float);
+    void* push_font; void* pop_font;
+    void(__cdecl* measure_text)(void*, const char*, uint32_t, float*, float*);
+    void(__cdecl* draw_text_ex)(void*, float, float, const char*, float, float, float, float, uint32_t);
+    uint32_t(__cdecl* create_canvas)(void*, uint32_t, uint32_t);
+    int(__cdecl* update_canvas)(void*, uint32_t, const uint8_t*, size_t, uint32_t);
+    int(__cdecl* draw_canvas)(void*, uint32_t, float, float, float, float, float, float, float, float);
+    void(__cdecl* destroy_canvas)(void*, uint32_t);
+    void(__cdecl* get_viewport_size)(void*, float*, float*);
+};
+using ViseSetBridgeFn = int(__cdecl*)(const ViseUiBridge*);
+using ViseDispatchFn = int(__cdecl*)(int);
+
+std::atomic<const ViseUiBridge*> g_vise_bridge{nullptr};
+std::atomic<ULONGLONG> g_vise_last_draw_ms{0};
+thread_local int g_vise_chain_depth = 0;
+
+std::mutex g_vise_peers_mu;
+ViseSetBridgeFn g_vise_peer_sets[8]{};
+ViseDispatchFn g_vise_peer_disps[8]{};
+int g_vise_peer_count = -1;
+
+std::mutex g_vise_snap_mu;
+HudSnapshot g_vise_snap{};
+float g_vise_alpha = 0.0f;
+uint64_t g_vise_last_toast_seq = 0;
+ULONGLONG g_vise_toast_until_ms = 0;
+ULONGLONG g_vise_last_tick_ms = 0;
+
+int find_other_vise_plugins(ViseSetBridgeFn* sets, ViseDispatchFn* disps, int max_n) {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&find_other_vise_plugins), &self);
+    HMODULE mods[512]{};
+    DWORD needed = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return 0;
+    int n = 0;
+    size_t count = std::min<size_t>(needed / sizeof(HMODULE), std::size(mods));
+    for (size_t i = 0; i < count && n < max_n; ++i) {
+        if (mods[i] == self) continue;
+        auto set_fn = reinterpret_cast<ViseSetBridgeFn>(GetProcAddress(mods[i], "vise_luau_set_ui_bridge"));
+        auto disp_fn = reinterpret_cast<ViseDispatchFn>(GetProcAddress(mods[i], "vise_luau_dispatch_ui"));
+        if (set_fn && disp_fn) {
+            sets[n] = set_fn;
+            disps[n] = disp_fn;
+            ++n;
+        }
+    }
+    return n;
+}
+
+// Enable Per-Monitor DPI Aware v2 ONLY on the HUD overlay thread so VODKA/LMB's own
+// DPI context is untouched while our layered window renders 1:1 at native physical
+// resolution (1440p / 1600p / 4K) instead of being bitmap-stretched by Windows DWM.
+void enable_thread_hidpi() {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return;
+    using SetDpiCtxFn = HANDLE(WINAPI*)(HANDLE);
+    auto set_ctx = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(u32, "SetThreadDpiAwarenessContext"));
+    if (!set_ctx) return;
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4, fallback PER_MONITOR_AWARE = (HANDLE)-3
+    if (!set_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+        set_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3)));
+    }
+}
 
 struct FindWinCtx {
     DWORD pid = 0;
@@ -294,7 +378,7 @@ void render_hud(HWND hwnd, RenderSurface& surf, const HudSnapshot& s,
     Bitmap canvas(card_w, card_h, card_w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(surf.bits));
     Graphics g(&canvas);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
 
     // Bahnschrift matches GTA VI's crisp condensed uppercase radio wheel typography
@@ -484,6 +568,165 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+std::string format_time_utf8(int total_sec, bool valid) {
+    if (!valid || total_sec < 0) return "--:--";
+    int hrs  = total_sec / 3600;
+    int mins = (total_sec % 3600) / 60;
+    int secs = total_sec % 60;
+    char buf[24];
+    if (hrs > 0) std::snprintf(buf, sizeof(buf), "%d:%02d:%02d", hrs, mins, secs);
+    else         std::snprintf(buf, sizeof(buf), "%d:%02d", mins, secs);
+    return std::string(buf);
+}
+
+bool draw_via_vise_bridge(const ViseUiBridge* b) {
+    if (!b || !b->draw_rect || !b->draw_text || !b->draw_line) return false;
+
+    HudSnapshot s;
+    {
+        std::lock_guard<std::mutex> lk(g_vise_snap_mu);
+        s = g_vise_snap;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (g_vise_last_tick_ms == 0) g_vise_last_tick_ms = now;
+    float dt = std::clamp(static_cast<float>(now - g_vise_last_tick_ms) / 1000.0f, 0.001f, 0.1f);
+    g_vise_last_tick_ms = now;
+
+    if (s.toast_seq != g_vise_last_toast_seq) {
+        g_vise_last_toast_seq = s.toast_seq;
+        if (s.enabled && s.custom_active) {
+            g_vise_toast_until_ms = now + 2200;
+        }
+    }
+
+    bool toast_active = (now < g_vise_toast_until_ms) && s.custom_active;
+    bool want_visible = s.enabled && (s.wheel_open || toast_active);
+    float target_alpha = want_visible ? 1.0f : 0.0f;
+    if (g_vise_alpha < target_alpha) {
+        g_vise_alpha = std::min(target_alpha, g_vise_alpha + dt / 0.13f);
+    } else if (g_vise_alpha > target_alpha) {
+        g_vise_alpha = std::max(target_alpha, g_vise_alpha - dt / 0.18f);
+    }
+    if (g_vise_alpha <= 0.005f) return true;
+
+    float vw = 0.0f, vh = 0.0f;
+    if (b->size >= offsetof(ViseUiBridge, get_viewport_size) + sizeof(b->get_viewport_size) && b->get_viewport_size) {
+        b->get_viewport_size(b->ctx, &vw, &vh);
+    }
+    if (vw < 320.0f || vh < 200.0f) {
+        HWND game_hwnd = find_game_window();
+        if (!game_hwnd) return false;
+        RECT rc{};
+        if (!GetClientRect(game_hwnd, &rc)) return false;
+        vw = static_cast<float>(rc.right - rc.left);
+        vh = static_cast<float>(rc.bottom - rc.top);
+    }
+    if (vw < 320.0f || vh < 200.0f) return false;
+
+    const float a = g_vise_alpha;
+    const float sc = std::clamp(vh / 1080.0f, 0.72f, 2.25f);
+    const TrackProgressState prog = compute_track_progress(s);
+    const float cx = vw * std::clamp(s.hud_x, 0.10f, 0.90f);
+    const float top_y = vh * std::clamp(s.hud_y, 0.05f, 0.90f);
+
+    auto measure_txt = [&](const std::string& t, float& tw, float& th) {
+        if (b->size >= offsetof(ViseUiBridge, measure_text) + sizeof(b->measure_text) && b->measure_text) {
+            b->measure_text(b->ctx, t.c_str(), 0, &tw, &th);
+            if (tw > 0.0f && th > 0.0f) return;
+        }
+        tw = static_cast<float>(t.size()) * 7.2f * sc;
+        th = 14.0f * sc;
+    };
+    auto shadow_txt = [&](float x, float y, const std::string& t, float r, float g, float bl, float al) {
+        b->draw_text(b->ctx, x + 1.0f, y + 1.4f, t.c_str(), 0.0f, 0.0f, 0.0f, 0.62f * al);
+        b->draw_text(b->ctx, x, y, t.c_str(), r, g, bl, al);
+    };
+
+    if (prog.visible) {
+        const float bar_w = kProgBarBaseW * sc;
+        const float bar_h = std::max(3.0f, 3.5f * sc);
+        const float bar_x = cx - bar_w * 0.5f;
+        const float row_y = top_y + 4.0f * sc;
+        const float bar_y = row_y + 7.0f * sc;
+        const float gap = 9.0f * sc;
+
+        std::string el = format_time_utf8(prog.elapsed_sec, true);
+        if (s.paused) el = "|| " + el;
+        std::string dur = format_time_utf8(prog.duration_sec, prog.has_duration);
+        float el_w = 0.0f, el_h = 0.0f, dur_w = 0.0f, dur_h = 0.0f;
+        measure_txt(el, el_w, el_h);
+        measure_txt(dur, dur_w, dur_h);
+
+        shadow_txt(bar_x - gap - el_w, bar_y - el_h * 0.5f + bar_h * 0.5f, el,
+                   s.paused ? 0.85f : 0.99f, s.paused ? 0.85f : 0.99f, 1.0f, a);
+        shadow_txt(bar_x + bar_w + gap, bar_y - dur_h * 0.5f + bar_h * 0.5f, dur,
+                   0.88f, 0.90f, 0.94f, a * (prog.has_duration ? 0.88f : 0.65f));
+
+        b->draw_rect(b->ctx, bar_x - 1.0f, bar_y - 1.0f, bar_w + 2.0f, bar_h + 2.0f,
+                     0.0f, 0.0f, 0.0f, 0.48f * a, bar_h * 0.5f + 1.0f);
+        b->draw_rect(b->ctx, bar_x, bar_y, bar_w, bar_h,
+                     1.0f, 1.0f, 1.0f, (s.paused ? 0.25f : 0.34f) * a, bar_h * 0.5f);
+        if (prog.has_duration) {
+            float fw = bar_w * prog.ratio;
+            if (fw >= 1.0f) {
+                b->draw_rect(b->ctx, bar_x, bar_y, fw, bar_h,
+                             s.paused ? 0.82f : 1.0f, s.paused ? 0.80f : 0.93f, s.paused ? 0.84f : 0.96f,
+                             (s.paused ? 0.68f : 0.97f) * a, bar_h * 0.5f);
+            }
+            float tick_w = std::max(2.5f, 2.5f * sc);
+            float tick_h = bar_h + 5.0f * sc;
+            float tick_x = std::clamp(bar_x + fw - tick_w * 0.5f, bar_x, bar_x + bar_w - tick_w);
+            float tick_y = bar_y - (tick_h - bar_h) * 0.5f;
+            b->draw_rect(b->ctx, tick_x - 1.0f, tick_y - 1.0f, tick_w + 2.0f, tick_h + 2.0f,
+                         0.0f, 0.0f, 0.0f, 0.55f * a, 0.0f);
+            b->draw_rect(b->ctx, tick_x, tick_y, tick_w, tick_h, 1.0f, 1.0f, 1.0f, a, 0.0f);
+        }
+    }
+
+    // Frameless volume row right below the progress bar (or at top_y for driving toast)
+    const float vol_y = top_y + (prog.visible ? 28.0f * sc : 6.0f * sc);
+    const float vbar_w = 144.0f * sc;
+    const float vbar_h = std::max(4.0f, 4.5f * sc);
+    const float vgap = 9.0f * sc;
+    const float vbar_x = cx - vbar_w * 0.5f;
+    const float vbar_y = vol_y + 7.0f * sc;
+
+    std::string left_lbl = s.using_gamepad ? "[LS]" : ("[" + (s.key_vol_down.empty() ? "-" : s.key_vol_down) + "]");
+    std::string right_lbl = s.using_gamepad ? "[Y]" : ("[" + (s.key_vol_up.empty() ? "+" : s.key_vol_up) + "]");
+    int vol_pct = static_cast<int>(std::lround(std::clamp(s.volume, 0.0f, 2.0f) * 100.0f));
+    std::string pct_lbl = std::to_string(vol_pct) + "%";
+    std::string right_full = right_lbl + "  " + pct_lbl;
+
+    float lw = 0.0f, lh = 0.0f, rw = 0.0f, rh = 0.0f;
+    measure_txt(left_lbl, lw, lh);
+    measure_txt(right_full, rw, rh);
+
+    shadow_txt(vbar_x - vgap - lw, vbar_y - lh * 0.5f + vbar_h * 0.5f, left_lbl, 0.98f, 0.98f, 1.0f, a);
+    shadow_txt(vbar_x + vbar_w + vgap, vbar_y - rh * 0.5f + vbar_h * 0.5f, right_full, 0.98f, 0.98f, 1.0f, a);
+
+    b->draw_rect(b->ctx, vbar_x - 1.0f, vbar_y - 1.0f, vbar_w + 2.0f, vbar_h + 2.0f,
+                 0.0f, 0.0f, 0.0f, 0.45f * a, 0.0f);
+    b->draw_rect(b->ctx, vbar_x, vbar_y, vbar_w, vbar_h, 1.0f, 1.0f, 1.0f, 0.34f * a, 0.0f);
+
+    float vnorm = std::clamp(s.volume / 2.0f, 0.0f, 1.0f);
+    float vfw = vbar_w * vnorm;
+    if (vfw >= 1.0f) {
+        b->draw_rect(b->ctx, vbar_x, vbar_y, vfw, vbar_h, 0.99f, 0.99f, 1.0f, 0.97f * a, 0.0f);
+    }
+    float mid_x = vbar_x + vbar_w * 0.5f;
+    b->draw_line(b->ctx, mid_x, vbar_y - 2.5f * sc, mid_x, vbar_y + vbar_h + 2.5f * sc,
+                 1.0f, 1.0f, 1.0f, 0.52f * a, std::max(1.0f, 1.1f * sc));
+
+    float kw = std::max(3.5f, 4.0f * sc);
+    float kh = vbar_h + 6.0f * sc;
+    float kx = std::clamp(vbar_x + vfw - kw * 0.5f, vbar_x - 1.0f, vbar_x + vbar_w - kw + 1.0f);
+    float ky = vbar_y - 3.0f * sc;
+    b->draw_rect(b->ctx, kx - 1.0f, ky - 1.0f, kw + 2.0f, kh + 2.0f, 0.0f, 0.0f, 0.0f, 0.62f * a, 0.0f);
+    b->draw_rect(b->ctx, kx, ky, kw, kh, 1.0f, 1.0f, 1.0f, a, 0.0f);
+    return true;
+}
+
 } // namespace
 
 HudOverlay::~HudOverlay() {
@@ -511,11 +754,16 @@ void HudOverlay::update(const HudSnapshot& snap) {
         std::lock_guard<std::mutex> lk(mu_);
         snap_ = snap;
     }
+    {
+        std::lock_guard<std::mutex> lk(g_vise_snap_mu);
+        g_vise_snap = snap;
+    }
     if (wake_event_) SetEvent(wake_event_);
 }
 
 void HudOverlay::ui_thread_main() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    enable_thread_hidpi();
 
     GdiplusStartupInput gdip_in;
     ULONG_PTR gdip_token = 0;
@@ -589,10 +837,15 @@ void HudOverlay::ui_thread_main() {
             }
         }
 
+        // When VISE's in-frame UI bridge is actively rendering, keep our Win32 layered window hidden.
+        ULONGLONG last_vise = g_vise_last_draw_ms.load(std::memory_order_relaxed);
+        bool vise_active = (g_vise_bridge.load(std::memory_order_acquire) != nullptr) &&
+                           (last_vise != 0) && ((now - last_vise) < 450);
+
         HWND game_hwnd = find_game_window();
         bool focused = (game_hwnd != nullptr) && (GetForegroundWindow() == game_hwnd);
         bool toast_active = (now < toast_until_ms) && s.custom_active;
-        bool want_visible = s.enabled && focused && (s.wheel_open || toast_active);
+        bool want_visible = !vise_active && s.enabled && focused && (s.wheel_open || toast_active);
 
         // Smooth fade in (130 ms) / fade out (180 ms)
         float target_alpha = want_visible ? 1.0f : 0.0f;
@@ -677,6 +930,62 @@ void HudOverlay::ui_thread_main() {
     DestroyWindow(hwnd);
     UnregisterClassW(kClassName, wc.hInstance);
     GdiplusShutdown(gdip_token);
+}
+
+extern "C" __declspec(dllexport) int __cdecl vise_luau_set_ui_bridge(const ViseUiBridge* bridge) {
+    const int d = g_vise_chain_depth;
+    ViseSetBridgeFn sets[8]{};
+    ViseDispatchFn disps[8]{};
+    int n = find_other_vise_plugins(sets, disps, 8);
+    if (d == 0) {
+        if (bridge && bridge->size < offsetof(ViseUiBridge, draw_line) + sizeof(bridge->draw_line)) {
+            return 1;
+        }
+        g_vise_bridge.store(bridge, std::memory_order_release);
+        g_vise_last_draw_ms.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(g_vise_peers_mu);
+            for (int i = 0; i < n; ++i) {
+                g_vise_peer_sets[i] = sets[i];
+                g_vise_peer_disps[i] = disps[i];
+            }
+            g_vise_peer_count = n;
+        }
+        Logger::write("hud: VISE in-frame UI bridge %s", bridge ? "bound" : "cleared");
+    }
+    int r = 0;
+    if (d < n) {
+        ++g_vise_chain_depth;
+        r = sets[d](bridge);
+        --g_vise_chain_depth;
+    }
+    return (d == 0) ? 0 : r;
+}
+
+extern "C" __declspec(dllexport) int __cdecl vise_luau_dispatch_ui(int overlay_open) {
+    const int d = g_vise_chain_depth;
+    if (d == 0) {
+        if (const ViseUiBridge* b = g_vise_bridge.load(std::memory_order_acquire)) {
+            if (draw_via_vise_bridge(b)) {
+                g_vise_last_draw_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            }
+        }
+    }
+    ViseDispatchFn disp = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vise_peers_mu);
+        if (g_vise_peer_count < 0) {
+            g_vise_peer_count = find_other_vise_plugins(g_vise_peer_sets, g_vise_peer_disps, 8);
+        }
+        if (d < g_vise_peer_count) disp = g_vise_peer_disps[d];
+    }
+    int r = 0;
+    if (disp) {
+        ++g_vise_chain_depth;
+        r = disp(overlay_open);
+        --g_vise_chain_depth;
+    }
+    return r;
 }
 
 } // namespace lr

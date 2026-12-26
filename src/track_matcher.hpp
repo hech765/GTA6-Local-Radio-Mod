@@ -13,6 +13,8 @@ struct ResolvedTrack {
     std::string cover_url;
     std::string source_url;
     std::string youtube_video_id;
+    std::string direct_audio_url;
+    std::string direct_audio_ext;
     std::string provider;
     int duration_seconds = 0;
 };

@@ -13,7 +13,7 @@ Downloads:
 
 Each subfolder you put inside `stations/` becomes its own station on the radio wheel (up to 32 stations). Audio is fed into the game's WavePlayer mixer at 48 kHz stereo, so it comes from car speakers, muffles behind doors, fades with distance, and uses the normal radio volume setting.
 
-Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded or per-track album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Syncs tracks directly from **Spotify**, **Apple Music**, **YouTube / YouTube Music**, **Deezer**, and **Tidal** links via `links.txt` **out of the box with zero backend server, zero API keys, and zero cookies** (and also auto-upgrades to [Sabrina Listens](https://github.com/hech765/sabrina-listens) if you run one). Local-only stations stay completely offline with zero network overhead, no extra DLLs, and the decoder thread sleeps when you aren't tuned to a custom station.
+Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded or per-track album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Syncs tracks directly from **Spotify**, **Apple Music**, **YouTube / YouTube Music**, **Deezer**, **Tidal**, **Qobuz**, and **Plex Media Server** via `links.txt` **out of the box with zero backend server, zero API keys, and zero cookies** (and also auto-upgrades to [Sabrina Listens](https://github.com/hech765/sabrina-listens) if you run one). Local-only stations stay completely offline with zero network overhead, no extra DLLs, and the decoder thread sleeps when you aren't tuned to a custom station.
 
 ## Compatibility & Supported Runners
 
@@ -32,7 +32,7 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 ### Installer
 1. Close the game.
 2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `larp-launcher.exe`, `lmb.toml`, etc. is).
-3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs `yt-dlp.exe`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal links immediately. (You can also open or create more streaming stations anytime via `[2] Open / Edit links.txt` in the installer.)
+3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs `yt-dlp.exe`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal / Qobuz / Plex links immediately. (You can also open or create more streaming stations anytime via `[2] Open / Edit links.txt` in the installer.)
 4. Or drop local music files into subfolders inside `stations/` (via `[3] Open Stations Folder`):
 
 ```text
@@ -40,7 +40,7 @@ stations/
   Synthwave FM/
     icon.png        (optional)
     station.ini     (optional: name=, shuffle=, volume=, radio_clock=, pause_with_radio=)
-    links.txt       (optional: Spotify / Apple Music / YouTube / YouTube Music / Deezer / Tidal URLs)
+    links.txt       (optional: Spotify / Apple / YouTube / Deezer / Tidal / Qobuz / Plex URLs)
     track1.mp3
     track2.flac
   Hip-Hop/
@@ -54,7 +54,7 @@ If your music is already somewhere else on disk, run the game once so `local_rad
 ### Manual
 Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` folder (or `plugins/` if you use VISE). Create a `stations/` folder next to it and add your station subfolders.
 
-## Streaming Links (Spotify, Apple Music, YouTube / YouTube Music, Deezer & Tidal)
+## Streaming Links (Spotify, Apple Music, YouTube / YT Music, Deezer, Tidal, Qobuz & Plex)
 
 **Works out of the box with ZERO backend server, ZERO API keys, and ZERO cookies!**
 
@@ -67,12 +67,15 @@ https://music.apple.com/us/album/example/123456789
 https://music.youtube.com/playlist?list=RDCLAK5uy_example
 https://www.deezer.com/us/playlist/example-id
 https://tidal.com/browse/playlist/example-id
+https://open.qobuz.com/track/12345678
+plex://playlist/42
 ```
 
 ### How Direct Mode works (zero-server default)
 1. **1-click setup:** `Install-Local-Radio.cmd` automatically downloads the official standalone `yt-dlp.exe` into `mods/tools/yt-dlp.exe` (or `plugins/tools/yt-dlp.exe` on VISE) during `[1] Install / Update` — or anytime later via `[4] Install / Update yt-dlp.exe`. **No `ffmpeg`, no Python, no backend server, no API keys, and no browser cookies are required.**
-2. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, and Tidal links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
-3. **Native audio & per-track album art:** `yt-dlp.exe` caches native `.m4a` / `.mp3` / `.opus` streams into `stations/<StationName>/stream_cache/` with no `ffmpeg` transcode needed, and downloads each track's album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
+2. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, and Qobuz links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
+3. **Direct Plex Media Server streaming (no `yt-dlp` needed):** Set `plex_url` (e.g. `http://192.168.1.50:32400`) and `plex_token` under `[streaming]` in `local_radio.ini`, then paste `plex://playlist/<id>`, `plex://album/<id>`, `plex://artist/<id>`, `plex://track/<id>`, direct Plex server URLs, or `app.plex.tv` links into `links.txt`. The mod pulls your original lossless `.flac` / `.mp3` / `.m4a` / `.wav` / `.opus` files and cover artwork directly from your Plex server via HTTP with zero transcoding and zero `yt-dlp` needed.
+4. **Native audio & per-track album art:** `yt-dlp.exe` caches native `.m4a` / `.mp3` / `.opus` streams into `stations/<StationName>/stream_cache/` with no `ffmpeg` transcode needed, and downloads each track's album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
 
 ### Playback, offline cache & optional Sabrina Listens backend
 - **Modes (`mode` in `local_radio.ini`):**
@@ -91,6 +94,8 @@ https://tidal.com/browse/playlist/example-id
 enabled = true
 mode = auto           # auto (Sabrina if running, else built-in Direct Mode), direct, or sabrina
 ytdlp_path =          # optional explicit path to yt-dlp.exe (auto-detects mods/tools/yt-dlp.exe or PATH)
+plex_url =            # optional Plex Media Server URL (e.g. http://192.168.1.50:32400)
+plex_token =          # optional X-Plex-Token for Plex links (pulls original FLAC/MP3/M4A directly)
 backend_url = http://127.0.0.1:8000
 format = mp3          # mp3, flac, m4a, aac, original (Sabrina backend)
 quality = 320         # 320, 256, or 192 (Sabrina backend mp3)
@@ -113,7 +118,7 @@ All bindings can be changed in `local_radio.ini`. When you open the radio wheel 
 
 Designed to have effectively **zero FPS impact** compared to running the unmodded game:
 
-- **GPU / Render:** No D3D12/Present hooks (does not touch the game's render pipeline, DLSS, or Frame Generation). The HUD layered window stays hidden (`SW_HIDE`, 0% GPU) during gameplay and only draws when the radio wheel is open or volume changes.
+- **GPU / Render:** No raw D3D12/Present hooks (never conflicts with DLSS or Frame Generation). On **VISE** (`enable_overlay = true`), the progress & volume bars draw right inside the game frame via VISE's native UI bridge (so Game Bar, ShadowPlay, and OBS Game Capture record them cleanly). On **VODKA / Larp / LMB**, the frameless overlay runs Per-Monitor HiDPI-aware (1:1 crisp rendering on 1440p/1600p/4K displays) and stays hidden (`SW_HIDE`, 0% GPU) during gameplay until the radio wheel opens or volume changes.
 - **CPU:** ~0% when idle (the single decoder thread sleeps on a condition variable when you aren't listening to a custom station), and < 0.2% on modern CPUs while actively decoding at below-normal thread priority. The audio mixer hook is lock-free with zero allocations or syscalls.
 - **Memory & VRAM:** ~4–10 MB RAM total (2.2 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon, and a lazily allocated, capped 8 MB 32-slot LRU album cover pool).
 

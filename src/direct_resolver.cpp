@@ -827,11 +827,12 @@ std::string extract_odesli_platform_url(const json::Value& root, const std::stri
     return plat->get_str("url");
 }
 
-bool resolve_tidal(const std::string& url,
-                   int max_tracks,
-                   const DirectEndpoints& ep,
-                   ResolvedResource& out,
-                   std::string* out_err) {
+bool resolve_odesli_service(const std::string& url,
+                            const std::string& provider_name,
+                            int max_tracks,
+                            const DirectEndpoints& ep,
+                            ResolvedResource& out,
+                            std::string* out_err) {
     json::Value root;
     if (!query_odesli(url, ep, root, out_err)) return false;
 
@@ -845,11 +846,11 @@ bool resolve_tidal(const std::string& url,
         ResolvedResource dz;
         if (resolve_deezer(deezer_url, max_tracks, ep, dz, nullptr) && !dz.tracks.empty()) {
             out = std::move(dz);
-            if (out.tracks.size() == 1) {
-                if (is_valid_youtube_video_id(ytm_vid)) {
-                    out.tracks[0].youtube_video_id = ytm_vid;
-                }
-                out.tracks[0].provider = "tidal";
+            for (auto& t : out.tracks) {
+                t.provider = provider_name;
+            }
+            if (out.tracks.size() == 1 && is_valid_youtube_video_id(ytm_vid)) {
+                out.tracks[0].youtube_video_id = ytm_vid;
             }
             return true;
         }
@@ -880,10 +881,10 @@ bool resolve_tidal(const std::string& url,
     }
     t.source_url = url;
     t.youtube_video_id = ytm_vid;
-    t.provider = "tidal";
+    t.provider = provider_name;
 
     if (t.title.empty() && !is_valid_youtube_video_id(t.youtube_video_id)) {
-        set_err(out_err, "Odesli returned no metadata or YouTube ID for Tidal URL");
+        set_err(out_err, "Odesli returned no metadata or YouTube ID for " + provider_name + " URL");
         return false;
     }
     if (t.title.empty()) t.title = t.youtube_video_id;
@@ -892,6 +893,22 @@ bool resolve_tidal(const std::string& url,
     out.cover_url = t.cover_url;
     out.tracks.push_back(std::move(t));
     return true;
+}
+
+bool resolve_tidal(const std::string& url,
+                   int max_tracks,
+                   const DirectEndpoints& ep,
+                   ResolvedResource& out,
+                   std::string* out_err) {
+    return resolve_odesli_service(url, "tidal", max_tracks, ep, out, out_err);
+}
+
+bool resolve_qobuz(const std::string& url,
+                   int max_tracks,
+                   const DirectEndpoints& ep,
+                   ResolvedResource& out,
+                   std::string* out_err) {
+    return resolve_odesli_service(url, "qobuz", max_tracks, ep, out, out_err);
 }
 
 bool resolve_youtube(const std::string& url,
@@ -965,7 +982,9 @@ bool is_single_odesli_track_url(const std::string& url) {
         return false;
     }
     if (su.host == "deezer.com" || su.host == "www.deezer.com" ||
-        su.host == "tidal.com" || su.host == "www.tidal.com" || su.host == "listen.tidal.com") {
+        su.host == "tidal.com" || su.host == "www.tidal.com" || su.host == "listen.tidal.com" ||
+        su.host == "open.qobuz.com" || su.host == "play.qobuz.com" ||
+        su.host == "qobuz.com" || su.host == "www.qobuz.com") {
         for (const auto& s : segs) {
             if (to_lower_ascii(s) == "track") return true;
         }
@@ -1383,6 +1402,10 @@ bool resolve_link_direct(const std::string& url,
     }
     if (su.host == "tidal.com" || su.host == "www.tidal.com" || su.host == "listen.tidal.com") {
         return resolve_tidal(trimmed, max_tracks, ep, out, out_err);
+    }
+    if (su.host == "open.qobuz.com" || su.host == "play.qobuz.com" ||
+        su.host == "qobuz.com" || su.host == "www.qobuz.com") {
+        return resolve_qobuz(trimmed, max_tracks, ep, out, out_err);
     }
     if (is_youtube_host(su.host)) {
         return resolve_youtube(trimmed, max_tracks, ep, out, out_err);
@@ -1866,6 +1889,339 @@ bool resolve_yt_playlist_ytdlp(const std::filesystem::path& ytdlp_exe,
         set_err(out_err, "YouTube playlist contained no playable videos");
         return false;
     }
+    return true;
+}
+
+namespace {
+
+std::string extract_http_origin(const std::string& raw) {
+    std::string u = trim(raw);
+    if (!is_safe_url(u)) return {};
+    std::string lower = to_lower_ascii(u);
+    size_t pos = 0;
+    if (lower.rfind("https://", 0) == 0) pos = 8;
+    else if (lower.rfind("http://", 0) == 0) pos = 7;
+    else return {};
+
+    size_t end = u.find_first_of("/?#", pos);
+    std::string auth = (end == std::string::npos) ? u.substr(pos) : u.substr(pos, end - pos);
+    if (auth.empty() || auth.find('@') != std::string::npos) return {};
+    return u.substr(0, pos) + auth;
+}
+
+std::string get_query_param_ci(const std::string& query, const std::string& key_lower) {
+    size_t i = 0;
+    while (i < query.size()) {
+        size_t amp = query.find('&', i);
+        std::string pair = (amp == std::string::npos) ? query.substr(i) : query.substr(i, amp - i);
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos) {
+            if (to_lower_ascii(pair.substr(0, eq)) == key_lower) {
+                return url_decode(pair.substr(eq + 1));
+            }
+        }
+        if (amp == std::string::npos) break;
+        i = amp + 1;
+    }
+    return {};
+}
+
+std::string normalize_plex_audio_ext(const std::string& container,
+                                     const std::string& file_path,
+                                     const std::string& part_key) {
+    auto map_ext = [](std::string s) -> std::string {
+        s = to_lower_ascii(trim(std::move(s)));
+        if (!s.empty() && s[0] == '.') s.erase(0, 1);
+        if (s == "mp4" || s == "m4a" || s == "alac") return "m4a";
+        if (s == "mpeg" || s == "mp3") return "mp3";
+        if (s == "flac" || s == "ogg" || s == "opus" || s == "wav" || s == "aac" || s == "wma") {
+            return s;
+        }
+        return {};
+    };
+
+    if (std::string e = map_ext(container); !e.empty()) return e;
+    for (const std::string* src : { &file_path, &part_key }) {
+        if (!src || src->empty()) continue;
+        size_t q = src->find('?');
+        std::string clean = (q == std::string::npos) ? *src : src->substr(0, q);
+        size_t dot = clean.rfind('.');
+        size_t slash = clean.find_last_of("/\\");
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+            if (std::string e = map_ext(clean.substr(dot + 1)); !e.empty()) return e;
+        }
+    }
+    return "mp3";
+}
+
+std::string join_plex_url(const std::string& base_url, const std::string& rel_or_abs) {
+    std::string s = trim(rel_or_abs);
+    if (s.empty()) return {};
+    std::string lower = to_lower_ascii(s);
+    if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) return s;
+    if (s[0] == '/') return base_url + s;
+    return base_url + "/" + s;
+}
+
+bool parse_plex_api_target(const std::string& path,
+                           std::string& out_api_path,
+                           std::string& out_rating_key,
+                           bool& out_check_type) {
+    auto segs = split_path_segments(path);
+    for (size_t i = 0; i + 1 < segs.size(); ++i) {
+        std::string seg = to_lower_ascii(segs[i]);
+        if (seg == "playlists" && is_all_digits(segs[i + 1])) {
+            out_rating_key = segs[i + 1];
+            out_api_path = "/playlists/" + out_rating_key + "/items";
+            out_check_type = false;
+            return true;
+        }
+        if (seg == "library" && i + 2 < segs.size() &&
+            to_lower_ascii(segs[i + 1]) == "metadata" && is_all_digits(segs[i + 2])) {
+            out_rating_key = segs[i + 2];
+            if (i + 3 < segs.size()) {
+                std::string sub = to_lower_ascii(segs[i + 3]);
+                if (sub == "children" || sub == "allleaves") {
+                    out_api_path = "/library/metadata/" + out_rating_key + "/" +
+                                   (sub == "allleaves" ? "allLeaves" : "children");
+                    out_check_type = false;
+                    return true;
+                }
+            }
+            out_api_path = "/library/metadata/" + out_rating_key;
+            out_check_type = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool resolve_plex_direct(const std::string& url,
+                         const std::string& configured_plex_url,
+                         const std::string& configured_plex_token,
+                         int max_tracks,
+                         ResolvedResource& out,
+                         std::string* out_err,
+                         std::string* out_effective_token) {
+    out = ResolvedResource{};
+    if (out_effective_token) out_effective_token->clear();
+    if (max_tracks <= 0) max_tracks = 50;
+
+    std::string trimmed = trim(url);
+    if (!is_safe_url(trimmed)) {
+        set_err(out_err, "invalid Plex URL");
+        return false;
+    }
+
+    // Separate optional #fragment (used by Plex Web URLs like #!/server/.../details?key=...)
+    size_t hash_pos = trimmed.find('#');
+    std::string before_hash = (hash_pos == std::string::npos) ? trimmed : trimmed.substr(0, hash_pos);
+    std::string frag = (hash_pos == std::string::npos) ? std::string{} : trimmed.substr(hash_pos + 1);
+
+    std::string main_query;
+    if (size_t q = before_hash.find('?'); q != std::string::npos) {
+        main_query = before_hash.substr(q + 1);
+    }
+    std::string frag_query;
+    if (size_t q = frag.find('?'); q != std::string::npos) {
+        frag_query = frag.substr(q + 1);
+    }
+
+    std::string token = get_query_param_ci(main_query, "x-plex-token");
+    if (token.empty()) token = get_query_param_ci(frag_query, "x-plex-token");
+    if (token.empty()) token = trim(configured_plex_token);
+    if (out_effective_token) *out_effective_token = token;
+
+    std::string base_url;
+    std::string api_path;
+    std::string rating_key;
+    bool check_type = false;
+
+    std::string lower = to_lower_ascii(trimmed);
+    if (lower.rfind("plex://", 0) == 0) {
+        base_url = strip_trailing_slash(configured_plex_url);
+        if (base_url.empty()) {
+            set_err(out_err, "plex:// links require [streaming] plex_url in local_radio.ini");
+            return false;
+        }
+        std::string rest = before_hash.substr(7);
+        if (size_t q = rest.find('?'); q != std::string::npos) rest.resize(q);
+        auto segs = split_path_segments(rest);
+        if (segs.size() < 2 || !is_all_digits(segs[1])) {
+            set_err(out_err, "expected plex://playlist|album|track|artist/<id>");
+            return false;
+        }
+        std::string kind = to_lower_ascii(segs[0]);
+        rating_key = segs[1];
+        if (kind == "playlist" || kind == "playlists") {
+            api_path = "/playlists/" + rating_key + "/items";
+        } else if (kind == "album" || kind == "albums") {
+            api_path = "/library/metadata/" + rating_key + "/children";
+        } else if (kind == "artist" || kind == "artists") {
+            api_path = "/library/metadata/" + rating_key + "/allLeaves";
+        } else if (kind == "track" || kind == "tracks") {
+            api_path = "/library/metadata/" + rating_key;
+        } else {
+            set_err(out_err, "unsupported plex:// type: " + kind);
+            return false;
+        }
+    } else {
+        SplitUrl su;
+        if (!split_http_url(trimmed, su)) {
+            set_err(out_err, "invalid Plex HTTP URL");
+            return false;
+        }
+        if (su.host == "app.plex.tv") {
+            base_url = strip_trailing_slash(configured_plex_url);
+            if (base_url.empty()) {
+                set_err(out_err, "app.plex.tv links require [streaming] plex_url in local_radio.ini");
+                return false;
+            }
+        } else {
+            base_url = strip_trailing_slash(extract_http_origin(trimmed));
+            if (base_url.empty()) {
+                set_err(out_err, "could not parse Plex server origin");
+                return false;
+            }
+        }
+
+        std::string key_param = get_query_param_ci(main_query, "key");
+        if (key_param.empty()) key_param = get_query_param_ci(frag_query, "key");
+
+        bool matched = false;
+        if (!key_param.empty()) {
+            matched = parse_plex_api_target(key_param, api_path, rating_key, check_type);
+        }
+        if (!matched) {
+            matched = parse_plex_api_target(su.path, api_path, rating_key, check_type);
+        }
+        if (!matched) {
+            set_err(out_err, "unsupported Plex URL path (use playlist, album, artist, or track URL)");
+            return false;
+        }
+    }
+
+    if (extract_http_origin(base_url).empty()) {
+        set_err(out_err, "invalid plex_url (expected http://host:32400 or https://...)");
+        return false;
+    }
+
+    std::string headers = "Accept: application/json\r\n";
+    if (!token.empty()) {
+        headers += "X-Plex-Token: " + token + "\r\n";
+    }
+
+    auto fetch_mc = [&](const std::string& req_path, json::Value& out_root) -> bool {
+        auto resp = http::request("GET", base_url + req_path, "", headers, 15000);
+        if (!resp.ok()) {
+            set_err(out_err, "Plex API failed: " +
+                    (resp.error.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error));
+            return false;
+        }
+        if (!json::parse(resp.body, out_root) || !out_root.is_object()) {
+            set_err(out_err, "invalid Plex JSON response");
+            return false;
+        }
+        return true;
+    };
+
+    json::Value root;
+    if (!fetch_mc(api_path, root)) return false;
+
+    const json::Value* mc = root.get("MediaContainer");
+    if (!mc || !mc->is_object()) {
+        set_err(out_err, "Plex response missing MediaContainer");
+        return false;
+    }
+
+    // If URL pointed to generic /library/metadata/<id>, expand album/artist/playlist containers automatically.
+    if (check_type) {
+        const auto* meta = mc->get("Metadata");
+        if (meta && meta->is_array() && !meta->arr.empty() && meta->arr[0].is_object()) {
+            std::string mtype = to_lower_ascii(meta->arr[0].get_str("type"));
+            std::string expand_path;
+            if (mtype == "album") expand_path = "/library/metadata/" + rating_key + "/children";
+            else if (mtype == "artist") expand_path = "/library/metadata/" + rating_key + "/allLeaves";
+            else if (mtype == "playlist") expand_path = "/playlists/" + rating_key + "/items";
+
+            if (!expand_path.empty()) {
+                // Capture container title/cover before expanding
+                out.title = clean_display_text(meta->arr[0].get_str("title"));
+                out.cover_url = join_plex_url(base_url, meta->arr[0].get_str("thumb", meta->arr[0].get_str("composite")));
+
+                json::Value child_root;
+                if (!fetch_mc(expand_path, child_root)) return false;
+                root = std::move(child_root);
+                mc = root.get("MediaContainer");
+                if (!mc || !mc->is_object()) {
+                    set_err(out_err, "Plex expanded response missing MediaContainer");
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (out.title.empty()) {
+        out.title = clean_display_text(mc->get_str("title", mc->get_str("parentTitle", mc->get_str("title1"))));
+    }
+    if (out.cover_url.empty()) {
+        out.cover_url = join_plex_url(base_url, mc->get_str("composite", mc->get_str("thumb", mc->get_str("art"))));
+    }
+
+    const auto* meta = mc->get("Metadata");
+    if (!meta || !meta->is_array()) {
+        set_err(out_err, "Plex MediaContainer contains no Metadata");
+        return false;
+    }
+
+    for (const auto& item : meta->arr) {
+        if (static_cast<int>(out.tracks.size()) >= max_tracks) break;
+        if (!item.is_object()) continue;
+
+        const auto* media_arr = item.get("Media");
+        if (!media_arr || !media_arr->is_array() || media_arr->arr.empty() || !media_arr->arr[0].is_object()) {
+            continue;
+        }
+        const auto& media0 = media_arr->arr[0];
+        const auto* part_arr = media0.get("Part");
+        if (!part_arr || !part_arr->is_array() || part_arr->arr.empty() || !part_arr->arr[0].is_object()) {
+            continue;
+        }
+        const auto& part0 = part_arr->arr[0];
+        std::string part_key = part0.get_str("key");
+        if (part_key.empty()) continue;
+
+        ResolvedTrack t;
+        t.id = json_id_as_string(item.get("ratingKey"));
+        if (t.id.empty()) t.id = part_key;
+        t.title = clean_display_text(item.get_str("title"));
+        if (t.title.empty()) continue;
+        t.artist = clean_display_text(item.get_str("originalTitle"));
+        if (t.artist.empty()) t.artist = clean_display_text(item.get_str("grandparentTitle"));
+        t.album = clean_display_text(item.get_str("parentTitle"));
+        double dur_ms = item.get_num("duration", 0.0);
+        if (dur_ms > 0.0) t.duration_seconds = static_cast<int>(std::lround(dur_ms / 1000.0));
+        t.cover_url = join_plex_url(
+            base_url, item.get_str("thumb", item.get_str("parentThumb", item.get_str("grandparentThumb"))));
+        if (t.cover_url.empty()) t.cover_url = out.cover_url;
+        t.direct_audio_url = join_plex_url(base_url, part_key);
+        t.direct_audio_ext = normalize_plex_audio_ext(
+            part0.get_str("container", media0.get_str("container")),
+            part0.get_str("file"),
+            part_key);
+        t.source_url = trimmed;
+        t.provider = "plex";
+        out.tracks.push_back(std::move(t));
+    }
+
+    if (out.tracks.empty()) {
+        set_err(out_err, "Plex resource contained no playable audio tracks");
+        return false;
+    }
+    if (out.title.empty()) out.title = out.tracks[0].title;
+    if (out.cover_url.empty()) out.cover_url = out.tracks[0].cover_url;
     return true;
 }
 

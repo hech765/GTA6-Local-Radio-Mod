@@ -467,6 +467,24 @@ void test_links_and_platform_classification() {
     assert(lr::classify_stream_url("HTTPS://WWW.DEEZER.COM/fr/album/302127") == LinkPlatform::Deezer);
     assert(std::strcmp(lr::platform_name(LinkPlatform::Deezer), "deezer") == 0);
 
+    // Qobuz
+    assert(lr::classify_stream_url("https://open.qobuz.com/track/12345678") == LinkPlatform::Qobuz);
+    assert(lr::classify_stream_url("https://play.qobuz.com/album/abcdef12345") == LinkPlatform::Qobuz);
+    assert(lr::classify_stream_url("https://www.qobuz.com/us-en/album/example/012345") == LinkPlatform::Qobuz);
+    assert(std::strcmp(lr::platform_name(LinkPlatform::Qobuz), "qobuz") == 0);
+
+    // Plex
+    assert(lr::classify_stream_url("plex://playlist/42") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("plex://album/100") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("plex://track/200?X-Plex-Token=abc") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("plex://artist/300") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("https://app.plex.tv/desktop/#!/server/abc/playlist?key=%2Fplaylists%2F42") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("http://192.168.1.50:32400/playlists/42/items") == LinkPlatform::Plex);
+    assert(lr::classify_stream_url("http://127.0.0.1:8080/library/metadata/100") == LinkPlatform::Plex);
+    assert(std::strcmp(lr::platform_name(LinkPlatform::Plex), "plex") == 0);
+    assert(lr::classify_stream_url("plex://invalid/42") == LinkPlatform::Unknown);
+    assert(lr::classify_stream_url("plex://playlist/notdigits") == LinkPlatform::Unknown);
+
     // Unsupported / invalid
     assert(lr::classify_stream_url("") == LinkPlatform::Unknown);
     assert(lr::classify_stream_url("   ") == LinkPlatform::Unknown);
@@ -1538,6 +1556,14 @@ private:
                       "\"deezer\":{\"url\":\"https://www.deezer.com/track/3135556\"}"
                     "}}";
                 send_response(c, 200, "OK", "application/json", resp);
+            } else if (path.find("qobuz.com") != std::string::npos) {
+                std::string resp = "{"
+                    "\"entityUniqueId\":\"QOBUZ_SONG::99887766\","
+                    "\"linksByPlatform\":{"
+                      "\"youtubeMusic\":{\"url\":\"https://music.youtube.com/watch?v=gAjR4_CbPpQ\"},"
+                      "\"deezer\":{\"url\":\"https://www.deezer.com/track/3135556\"}"
+                    "}}";
+                send_response(c, 200, "OK", "application/json", resp);
             } else {
                 send_response(c, 404, "Not Found", "application/json", R"({"code":404})");
             }
@@ -1691,7 +1717,7 @@ void test_direct_resolver_mock_http() {
         assert(pl_res.tracks[1].id == "spNeedYtmSrch02");
     }
 
-    // 6. Tidal via Odesli -> Deezer metadata delegation + direct YouTube Music ID
+    // 6. Tidal & Qobuz via Odesli -> Deezer metadata delegation + direct YouTube Music ID
     {
         lr::ResolvedResource tidal_res;
         assert(lr::resolve_link_direct("https://tidal.com/browse/track/12345678", 50, tidal_res, nullptr, ep));
@@ -1699,6 +1725,14 @@ void test_direct_resolver_mock_http() {
         assert(tidal_res.tracks[0].title == "Harder, Better, Faster, Stronger");
         assert(tidal_res.tracks[0].youtube_video_id == "gAjR4_CbPpQ");
         assert(tidal_res.tracks[0].provider == "tidal");
+
+        lr::ResolvedResource qobuz_res;
+        assert(lr::resolve_link_direct("https://open.qobuz.com/track/99887766", 50, qobuz_res, nullptr, ep));
+        assert(qobuz_res.tracks.size() == 1);
+        assert(qobuz_res.tracks[0].title == "Harder, Better, Faster, Stronger");
+        assert(qobuz_res.tracks[0].artist == "Daft Punk");
+        assert(qobuz_res.tracks[0].youtube_video_id == "gAjR4_CbPpQ");
+        assert(qobuz_res.tracks[0].provider == "qobuz");
     }
 
     // 7. YouTube Music InnerTube WEB_REMIX candidate selection & garbage rejection
@@ -1901,6 +1935,326 @@ void test_direct_mode_auto_fallback_and_ytdlp() {
     std::printf("[PASS] Direct Mode E2E (auto fallback on 503, yt-dlp validation/cancel/playlist, sidecar art, zero re-DL)\n");
 }
 
+// ---- Loopback mock Plex Media Server for direct FLAC/MP3 streaming tests (no yt-dlp!) ----
+
+class MockPlexServer {
+public:
+    MockPlexServer() = default;
+    ~MockPlexServer() { stop(); }
+
+    static constexpr const char* kExpectedToken = "plex_secret_token_xyz";
+    static std::string flac_bytes() { return "fLaC_MOCK_LOSSLESS_PLEX_TRACK_1"; }
+    static std::string mp3_bytes()  { return "ID3_MOCK_PLEX_ALBUM_TRACK_2"; }
+
+    bool start() {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsa_ok_ = true;
+
+        listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_sock_ == INVALID_SOCKET) return false;
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(listen_sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return false;
+        int alen = sizeof(addr);
+        if (getsockname(listen_sock_, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) return false;
+        port_ = ntohs(addr.sin_port);
+
+        if (listen(listen_sock_, 16) != 0) return false;
+        running_.store(true);
+        thread_ = std::thread([this]() { serve_loop(); });
+        return true;
+    }
+
+    void stop() {
+        running_.store(false);
+        if (listen_sock_ != INVALID_SOCKET) {
+            closesocket(listen_sock_);
+            listen_sock_ = INVALID_SOCKET;
+        }
+        if (thread_.joinable()) thread_.join();
+        if (wsa_ok_) {
+            WSACleanup();
+            wsa_ok_ = false;
+        }
+    }
+
+    std::string base_url() const {
+        return "http://127.0.0.1:" + std::to_string(port_);
+    }
+
+    size_t count_path(const std::string& path) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& r : requests_) {
+            if (r.path == path) ++n;
+        }
+        return n;
+    }
+
+    bool all_requests_had_token() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (requests_.empty()) return false;
+        for (const auto& r : requests_) {
+            if (r.session_header != kExpectedToken) return false;
+        }
+        return true;
+    }
+
+private:
+    static std::string lower_str(std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    void send_all(SOCKET s, const std::string& data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    }
+
+    void send_response(SOCKET s, int code, const std::string& reason,
+                       const std::string& content_type, const std::string& body) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << reason << "\r\n"
+            << "Content-Type: " << content_type << "\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n\r\n";
+        send_all(s, oss.str());
+        if (!body.empty()) send_all(s, body);
+    }
+
+    void handle_client(SOCKET c) {
+        DWORD timeout_ms = 5000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+
+        std::string raw;
+        char buf[4096];
+        size_t hdr_end = std::string::npos;
+        while (hdr_end == std::string::npos) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            raw.append(buf, static_cast<size_t>(n));
+            hdr_end = raw.find("\r\n\r\n");
+            if (raw.size() > 65536) return;
+        }
+
+        std::string header_part = raw.substr(0, hdr_end);
+        std::istringstream hss(header_part);
+        std::string req_line;
+        std::getline(hss, req_line);
+        if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+
+        std::istringstream rlss(req_line);
+        std::string method, path;
+        rlss >> method >> path;
+
+        std::string plex_token;
+        std::string hline;
+        while (std::getline(hss, hline)) {
+            if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+            size_t col = hline.find(':');
+            if (col == std::string::npos) continue;
+            if (lower_str(lr::trim(hline.substr(0, col))) == "x-plex-token") {
+                plex_token = lr::trim(hline.substr(col + 1));
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            requests_.push_back(RecordedRequest{method, path, plex_token, {}});
+        }
+
+        if (plex_token != kExpectedToken) {
+            send_response(c, 401, "Unauthorized", "application/json", R"({"error":"missing token"})");
+            return;
+        }
+
+        const auto& red = tiny_red_png();
+        const auto& blue = tiny_blue_png();
+
+        if (path == "/playlists/42/items") {
+            std::string resp = R"JSON({
+                "MediaContainer": {
+                    "title": "Vice Hi-Fi",
+                    "composite": "/art/plex_station.png",
+                    "Metadata": [
+                        {
+                            "ratingKey": "901",
+                            "type": "track",
+                            "title": "Nightcall",
+                            "grandparentTitle": "Kavinsky",
+                            "parentTitle": "OutRun",
+                            "duration": 258000,
+                            "thumb": "/art/plex_track.png",
+                            "Media": [{
+                                "container": "flac",
+                                "Part": [{
+                                    "key": "/library/parts/901/file.flac",
+                                    "file": "/music/Kavinsky - Nightcall.flac",
+                                    "container": "flac"
+                                }]
+                            }]
+                        }
+                    ]
+                }
+            })JSON";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (path == "/library/metadata/100") {
+            // Generic album metadata -> triggers automatic /children expansion!
+            std::string resp = R"JSON({
+                "MediaContainer": {
+                    "Metadata": [{
+                        "ratingKey": "100",
+                        "type": "album",
+                        "title": "Souvlaki",
+                        "thumb": "/art/plex_station.png"
+                    }]
+                }
+            })JSON";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (path == "/library/metadata/100/children") {
+            std::string resp = R"JSON({
+                "MediaContainer": {
+                    "parentTitle": "Souvlaki",
+                    "Metadata": [{
+                        "ratingKey": "902",
+                        "type": "track",
+                        "title": "Alison",
+                        "grandparentTitle": "Slowdive",
+                        "parentTitle": "Souvlaki",
+                        "duration": 231000,
+                        "thumb": "/art/plex_track.png",
+                        "Media": [{
+                            "container": "mp3",
+                            "Part": [{
+                                "key": "/library/parts/902/file.mp3",
+                                "file": "/music/Slowdive - Alison.mp3",
+                                "container": "mp3"
+                            }]
+                        }]
+                    }]
+                }
+            })JSON";
+            send_response(c, 200, "OK", "application/json", resp);
+        } else if (path == "/library/parts/901/file.flac") {
+            send_response(c, 200, "OK", "audio/flac", flac_bytes());
+        } else if (path == "/library/parts/902/file.mp3") {
+            send_response(c, 200, "OK", "audio/mpeg", mp3_bytes());
+        } else if (path == "/art/plex_track.png") {
+            send_response(c, 200, "OK", "image/png",
+                          std::string(reinterpret_cast<const char*>(red.data()), red.size()));
+        } else if (path == "/art/plex_station.png") {
+            send_response(c, 200, "OK", "image/png",
+                          std::string(reinterpret_cast<const char*>(blue.data()), blue.size()));
+        } else {
+            send_response(c, 404, "Not Found", "application/json", R"({"error":"not found"})");
+        }
+    }
+
+    void serve_loop() {
+        while (running_.load()) {
+            SOCKET c = accept(listen_sock_, nullptr, nullptr);
+            if (c == INVALID_SOCKET) {
+                if (!running_.load()) break;
+                continue;
+            }
+            handle_client(c);
+            closesocket(c);
+        }
+    }
+
+    bool wsa_ok_ = false;
+    SOCKET listen_sock_ = INVALID_SOCKET;
+    uint16_t port_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    mutable std::mutex mu_;
+    std::vector<RecordedRequest> requests_;
+};
+
+void test_plex_direct_sync_without_ytdlp() {
+    MockPlexServer plex;
+    assert(plex.start());
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / "lr_test_plex_e2e";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    auto st_dir = tmp_dir / "Plex Radio";
+    std::filesystem::create_directories(st_dir, ec);
+
+    // Mix plex:// playlist link + Plex Web app.plex.tv album link (tests #fragment key= + album expansion!)
+    {
+        std::ofstream lf(st_dir / "links.txt", std::ios::binary);
+        lf << "plex://playlist/42\n"
+           << "https://app.plex.tv/desktop/#!/server/abc123/details?key=%2Flibrary%2Fmetadata%2F100\n";
+    }
+
+    std::vector<std::pair<int, std::filesystem::path>> ready_tracks;
+    std::mutex ready_mu;
+
+    lr::SabrinaSync sync;
+    lr::SyncConfig cfg;
+    cfg.enabled = true;
+    cfg.mode = "direct";
+    cfg.ytdlp_path = "C:\\nonexistent\\missing_ytdlp_must_not_be_needed.exe";
+    cfg.mod_dir = tmp_dir; // No yt-dlp.exe anywhere here!
+    cfg.plex_url = plex.base_url();
+    cfg.plex_token = MockPlexServer::kExpectedToken;
+    cfg.max_tracks_per_link = 50;
+
+    sync.configure(cfg, [&](int station_idx, const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> lk(ready_mu);
+        ready_tracks.emplace_back(station_idx, path);
+    });
+    sync.set_stations({ lr::SyncStation{5, st_dir, "Plex Radio"} });
+
+    std::atomic<bool> running_flag{true};
+    int dl1 = sync.sync_once(running_flag);
+    assert(dl1 == 2);
+    assert(ready_tracks.size() == 2);
+    assert(plex.all_requests_had_token());
+
+    const auto& red = tiny_red_png();
+    const auto& blue = tiny_blue_png();
+    bool saw_flac = false, saw_mp3 = false;
+    for (const auto& [sidx, p] : ready_tracks) {
+        assert(sidx == 5);
+        assert(std::filesystem::is_regular_file(p));
+        assert(p.parent_path().filename() == "stream_cache");
+        assert(lr::extract_track_cover_bytes(p, st_dir) == red);
+        if (p.filename() == "Kavinsky - Nightcall.flac") {
+            assert(read_file_bytes(p) == MockPlexServer::flac_bytes());
+            saw_flac = true;
+        } else if (p.filename() == "Slowdive - Alison.mp3") {
+            assert(read_file_bytes(p) == MockPlexServer::mp3_bytes());
+            saw_mp3 = true;
+        } else {
+            assert(false && "Unexpected Plex filename");
+        }
+    }
+    assert(saw_flac && saw_mp3);
+    assert(read_file_bytes(st_dir / "icon.jpg") ==
+           std::string(reinterpret_cast<const char*>(blue.data()), blue.size()));
+
+    // Second sync pass: zero re-downloads!
+    int dl2 = sync.sync_once(running_flag);
+    assert(dl2 == 0);
+    assert(ready_tracks.size() == 2);
+    assert(plex.count_path("/library/parts/901/file.flac") == 1);
+    assert(plex.count_path("/library/parts/902/file.mp3") == 1);
+
+    plex.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[PASS] Plex Direct Sync E2E (X-Plex-Token, FLAC/MP3, album expansion, sidecar art, NO yt-dlp needed)\n");
+}
+
 // Self-mocking PE helper mode so tests exercise real CreateProcessW(ytdlp_exe, ...) without cmd.exe
 int maybe_run_mock_ytdlp(int argc, char** argv) {
     if (argc < 2) return -1;
@@ -1962,6 +2316,7 @@ int main(int argc, char** argv) {
     test_per_track_sidecar_cover();
     test_direct_resolver_mock_http();
     test_direct_mode_auto_fallback_and_ytdlp();
+    test_plex_direct_sync_without_ytdlp();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

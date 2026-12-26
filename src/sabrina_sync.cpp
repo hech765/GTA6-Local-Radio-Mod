@@ -44,7 +44,34 @@ bool parse_spotify_uri(const std::string& raw, std::string* out_https_url = null
     return true;
 }
 
-bool extract_http_host_and_path(const std::string& url, std::string& out_host, std::string& out_path) {
+bool parse_plex_uri(const std::string& raw) {
+    std::string lower = to_lower_ascii(raw);
+    if (lower.rfind("plex://", 0) != 0) return false;
+    size_t q = raw.find('?', 7);
+    std::string rest = (q == std::string::npos) ? raw.substr(7) : raw.substr(7, q - 7);
+    size_t slash = rest.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+    std::string kind = to_lower_ascii(rest.substr(0, slash));
+    std::string id = rest.substr(slash + 1);
+    while (!id.empty() && id.back() == '/') id.pop_back();
+    if (kind != "playlist" && kind != "playlists" &&
+        kind != "album" && kind != "albums" &&
+        kind != "track" && kind != "tracks" &&
+        kind != "artist" && kind != "artists") {
+        return false;
+    }
+    if (id.empty() || id.size() > 32) return false;
+    for (unsigned char c : id) {
+        if (!std::isdigit(c)) return false;
+    }
+    return true;
+}
+
+bool extract_http_host_and_path(const std::string& url,
+                                std::string& out_host,
+                                std::string& out_path,
+                                std::string* out_port = nullptr) {
+    if (out_port) out_port->clear();
     if (!is_safe_url_chars(url)) return false;
     std::string lower = to_lower_ascii(url);
     size_t scheme_len = 0;
@@ -66,6 +93,7 @@ bool extract_http_host_and_path(const std::string& url, std::string& out_host, s
         for (unsigned char c : port_str) {
             if (!std::isdigit(c)) return false;
         }
+        if (out_port) *out_port = port_str;
         authority = authority.substr(0, colon);
     }
     if (authority.empty()) return false;
@@ -155,7 +183,7 @@ std::string sanitize_audio_ext(const std::string& raw_fmt, const std::string& fa
         if (f == "mp3_320" || f == "mp3_256" || f == "mp3_192") return "mp3";
         if (f == "aac_256") return "m4a";
         if (f == "mp3" || f == "flac" || f == "m4a" || f == "aac" ||
-            f == "ogg" || f == "opus" || f == "wav") {
+            f == "ogg" || f == "opus" || f == "wav" || f == "wma") {
             return f;
         }
         return {};
@@ -222,6 +250,8 @@ const char* platform_name(LinkPlatform p) {
         case LinkPlatform::YouTube:      return "youtube";
         case LinkPlatform::Tidal:        return "tidal";
         case LinkPlatform::Deezer:       return "deezer";
+        case LinkPlatform::Qobuz:        return "qobuz";
+        case LinkPlatform::Plex:         return "plex";
         default:                         return "unknown";
     }
 }
@@ -233,9 +263,12 @@ LinkPlatform classify_stream_url(const std::string& raw_url) {
     if (parse_spotify_uri(url)) {
         return LinkPlatform::Spotify;
     }
+    if (parse_plex_uri(url)) {
+        return LinkPlatform::Plex;
+    }
 
-    std::string host, path;
-    if (!extract_http_host_and_path(url, host, path)) return LinkPlatform::Unknown;
+    std::string host, path, port;
+    if (!extract_http_host_and_path(url, host, path, &port)) return LinkPlatform::Unknown;
     if (!has_non_root_path(path)) return LinkPlatform::Unknown;
 
     if (host == "open.spotify.com" || host == "play.spotify.com" || host == "spotify.link" || host == "spotify.app.link") {
@@ -256,6 +289,19 @@ LinkPlatform classify_stream_url(const std::string& raw_url) {
     if (host == "deezer.com" || host == "www.deezer.com" ||
         host == "deezer.page.link" || host == "link.deezer.com") {
         return LinkPlatform::Deezer;
+    }
+    if (host == "open.qobuz.com" || host == "play.qobuz.com" ||
+        host == "qobuz.com" || host == "www.qobuz.com") {
+        return LinkPlatform::Qobuz;
+    }
+    if (host == "app.plex.tv") {
+        return LinkPlatform::Plex;
+    }
+    std::string lower_path = to_lower_ascii(path);
+    if (port == "32400" ||
+        lower_path.find("/playlists/") != std::string::npos ||
+        lower_path.find("/library/metadata/") != std::string::npos) {
+        return LinkPlatform::Plex;
     }
     return LinkPlatform::Unknown;
 }
@@ -478,6 +524,8 @@ void SabrinaSync::configure(const SyncConfig& cfg, TrackReadyCallback on_track_r
     cfg_.mode = normalize_sync_mode(cfg_.mode);
     cfg_.backend_url = normalize_base_url(cfg_.backend_url);
     cfg_.ytdlp_path = trim(cfg_.ytdlp_path);
+    cfg_.plex_url = normalize_base_url(cfg_.plex_url);
+    cfg_.plex_token = trim(cfg_.plex_token);
     cfg_.batch_size = std::clamp(cfg_.batch_size > 0 ? cfg_.batch_size : 3, 1, 8);
     cfg_.poll_interval_ms = std::clamp(cfg_.poll_interval_ms > 0 ? cfg_.poll_interval_ms : 500, 10, 10000);
     cfg_.job_timeout_ms = std::clamp(cfg_.job_timeout_ms > 0 ? cfg_.job_timeout_ms : 180000, 5000, 600000);
@@ -605,7 +653,8 @@ bool SabrinaSync::check_backend_health(const std::string& base_url,
 
 void SabrinaSync::maybe_download_station_cover(const SyncStation& st,
                                                const std::string& cover_url,
-                                               const std::atomic<bool>& running_flag) const {
+                                               const std::atomic<bool>& running_flag,
+                                               const std::string& extra_headers) const {
     if (cover_url.empty() || !running_flag.load(std::memory_order_relaxed)) return;
     if (station_has_icon_file(st.dir)) return;
 
@@ -614,14 +663,15 @@ void SabrinaSync::maybe_download_station_cover(const SyncStation& st,
 
     auto dest = st.dir / L"icon.jpg";
     std::string err;
-    if (http::download_to_file(cover_url, dest, {}, running_flag, 15000, &err)) {
+    if (http::download_to_file(cover_url, dest, extra_headers, running_flag, 15000, &err)) {
         Logger::write("sabrina[%s]: downloaded station artwork to icon.jpg", st.name.c_str());
     }
 }
 
 void SabrinaSync::maybe_download_track_cover(const std::filesystem::path& audio_path,
                                              const std::string& cover_url,
-                                             const std::atomic<bool>& running_flag) const {
+                                             const std::atomic<bool>& running_flag,
+                                             const std::string& extra_headers) const {
     if (audio_path.empty() || cover_url.empty() || !running_flag.load(std::memory_order_relaxed)) return;
     if (track_sidecar_cover_exists(audio_path)) return;
 
@@ -631,7 +681,92 @@ void SabrinaSync::maybe_download_track_cover(const std::filesystem::path& audio_
     auto dest = audio_path;
     dest.replace_extension(L".jpg");
     std::string err;
-    http::download_to_file(cover_url, dest, {}, running_flag, 10000, &err);
+    http::download_to_file(cover_url, dest, extra_headers, running_flag, 10000, &err);
+}
+
+int SabrinaSync::sync_plex_link(const SyncStation& st,
+                                const StreamLink& link,
+                                const SyncConfig& cfg,
+                                SyncedTrackStore& store,
+                                std::unordered_set<std::string>& seen_keys,
+                                const TrackReadyCallback& cb,
+                                const std::atomic<bool>& running_flag) const {
+    const int max_tracks_int = (cfg.max_tracks_per_link > 0) ? cfg.max_tracks_per_link : 10000;
+    const size_t max_tracks = static_cast<size_t>(max_tracks_int);
+
+    Logger::write("plex[%s]: resolving %s", st.name.c_str(), link.url.c_str());
+
+    ResolvedResource res;
+    std::string res_err;
+    std::string effective_token;
+    if (!resolve_plex_direct(link.url, cfg.plex_url, cfg.plex_token, max_tracks_int, res, &res_err, &effective_token) ||
+        res.tracks.empty()) {
+        Logger::write("plex[%s]: failed to resolve %s (%s)",
+                      st.name.c_str(), link.url.c_str(),
+                      res_err.empty() ? "no tracks found" : res_err.c_str());
+        return 0;
+    }
+
+    std::string plex_headers;
+    if (!effective_token.empty()) {
+        plex_headers = "X-Plex-Token: " + effective_token + "\r\n";
+    }
+
+    std::string station_cover = res.cover_url;
+    if (station_cover.empty() && !res.tracks[0].cover_url.empty()) {
+        station_cover = res.tracks[0].cover_url;
+    }
+    if (!station_cover.empty()) {
+        maybe_download_station_cover(st, station_cover, running_flag, plex_headers);
+    }
+
+    int downloaded = 0;
+    size_t inspect_limit = std::min(res.tracks.size(), max_tracks);
+    for (size_t i = 0; i < inspect_limit && running_flag.load(std::memory_order_relaxed); ++i) {
+        const auto& tr = res.tracks[i];
+        if (tr.direct_audio_url.empty()) continue;
+
+        std::string tid = !tr.id.empty() ? tr.id : tr.direct_audio_url;
+        std::string sync_key = sanitize_tsv_field("plex:" + tid);
+        if (store.is_synced(sync_key, st.dir)) continue;
+        if (!seen_keys.insert(sync_key).second) continue;
+
+        std::string title = tr.title.empty() ? tid : tr.title;
+        std::string label = tr.artist.empty() ? title : (tr.artist + " - " + title);
+        std::string stem = sanitize_filename(label, 120);
+        std::string ext = sanitize_audio_ext(tr.direct_audio_ext, "mp3");
+
+        std::filesystem::path cache_dir = st.dir / L"stream_cache";
+        std::error_code ec;
+        std::filesystem::create_directories(cache_dir, ec);
+
+        std::filesystem::path dest_path = cache_dir / utf8_to_wide(stem + "." + ext);
+        if (std::filesystem::exists(dest_path, ec)) {
+            dest_path = cache_dir / utf8_to_wide(stem + "_" + hex8(joaat(sync_key)) + "." + ext);
+        }
+
+        std::string dl_err;
+        if (!http::download_to_file(tr.direct_audio_url, dest_path, plex_headers, running_flag, 120000, &dl_err)) {
+            Logger::write("plex[%s]: download failed for '%s': %s",
+                          st.name.c_str(), label.c_str(), dl_err.c_str());
+            continue;
+        }
+
+        const std::string& track_cover = !tr.cover_url.empty() ? tr.cover_url : res.cover_url;
+        if (!track_cover.empty()) {
+            maybe_download_track_cover(dest_path, track_cover, running_flag, plex_headers);
+        }
+
+        std::filesystem::path rel = std::filesystem::path(L"stream_cache") / dest_path.filename();
+        store.record(sync_key, rel);
+        ++downloaded;
+        Logger::write("plex[%s]: ready '%s'",
+                      st.name.c_str(), wide_to_utf8(dest_path.filename().wstring()).c_str());
+        if (cb) {
+            cb(st.station_idx, dest_path);
+        }
+    }
+    return downloaded;
 }
 
 int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
@@ -691,13 +826,9 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
     int total_downloaded = 0;
     if (use_direct) {
         auto ytdlp_exe = find_ytdlp_executable(cfg.ytdlp_path, cfg.mod_dir);
-        if (ytdlp_exe.empty()) {
-            if (!logged_missing_ytdlp_.exchange(true, std::memory_order_relaxed)) {
-                Logger::write("stream: Direct Mode requires yt-dlp.exe (not found in tools\\yt-dlp.exe, mod folder, or PATH) — run Install-Local-Radio.cmd to install it automatically; offline cached tracks remain playable");
-            }
-            return 0;
+        if (!ytdlp_exe.empty()) {
+            logged_missing_ytdlp_.store(false, std::memory_order_relaxed);
         }
-        logged_missing_ytdlp_.store(false, std::memory_order_relaxed);
         for (const auto& st : active_stations) {
             if (!running_flag.load(std::memory_order_relaxed)) break;
             total_downloaded += sync_station_direct(st, cfg, ytdlp_exe, cb, running_flag);
@@ -731,6 +862,19 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
 
     for (const auto& link : links) {
         if (!running_flag.load(std::memory_order_relaxed)) break;
+
+        if (link.platform == LinkPlatform::Plex) {
+            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag);
+            continue;
+        }
+
+        if (ytdlp_exe.empty()) {
+            if (!logged_missing_ytdlp_.exchange(true, std::memory_order_relaxed)) {
+                Logger::write("stream: Direct Mode requires yt-dlp.exe for %s links (not found in tools\\yt-dlp.exe, mod folder, or PATH) — run Install-Local-Radio.cmd to install it automatically; Plex and offline cached tracks remain playable",
+                              platform_name(link.platform));
+            }
+            continue;
+        }
 
         Logger::write("direct[%s]: resolving %s link %s",
                       st.name.c_str(), platform_name(link.platform), link.url.c_str());
@@ -879,6 +1023,11 @@ int SabrinaSync::sync_station(const SyncStation& st,
 
     for (const auto& link : links) {
         if (!running_flag.load(std::memory_order_relaxed)) break;
+
+        if (link.platform == LinkPlatform::Plex) {
+            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag);
+            continue;
+        }
 
         Logger::write("sabrina[%s]: resolving %s link %s",
                       st.name.c_str(), platform_name(link.platform), link.url.c_str());

@@ -164,7 +164,7 @@ void StationManager::ensure_default_files() {
               << "# Optional per-station files inside each subfolder:\n"
               << "#   icon.png (or logo.png) -> custom 256x256 wheel icon\n"
               << "#   station.ini            -> override name=, shuffle=, volume=, radio_clock=, pause_with_radio=\n"
-              << "#   links.txt              -> optional Spotify/Apple Music/YouTube Music/Deezer/Tidal URLs\n\n"
+              << "#   links.txt              -> optional Spotify/Apple/YouTube/Deezer/Tidal/Qobuz/Plex URLs\n\n"
               << "[general]\n"
               << "stations_dir = stations\n"
               << "shuffle = true\n"
@@ -187,7 +187,7 @@ void StationManager::ensure_default_files() {
               << "rescan_key = F9\n"
               << "controller_wheel_skip = true\n\n"
               << "[streaming]\n"
-              << "# Sync Spotify, Apple Music, YouTube Music, YouTube, Deezer, and Tidal links\n"
+              << "# Sync Spotify, Apple Music, YouTube Music, YouTube, Deezer, Tidal, Qobuz, and Plex links\n"
               << "# Put one track, album, or playlist URL per line in stations\\<StationName>\\links.txt\n"
               << "enabled = true\n"
               << "# Sync mode:\n"
@@ -197,6 +197,9 @@ void StationManager::ensure_default_files() {
               << "mode = auto\n"
               << "# Optional path to yt-dlp.exe (leave blank to auto-detect tools\\yt-dlp.exe, yt-dlp.exe, or PATH)\n"
               << "ytdlp_path = \n"
+              << "# Optional Plex Media Server URL & token (for plex:// or app.plex.tv links; pulls original files directly)\n"
+              << "plex_url = \n"
+              << "plex_token = \n"
               << "backend_url = http://127.0.0.1:8000\n"
               << "# Supported formats (Sabrina backend): mp3, flac, m4a, aac, original\n"
               << "format = mp3\n"
@@ -215,7 +218,7 @@ void StationManager::ensure_default_files() {
         std::ofstream readme(sample / "PUT_MUSIC_HERE.txt");
         if (readme) {
             readme << "Drop your local audio files (.mp3, .flac, .wav, .ogg, .m4a, .aac, .opus, .wma) here.\n"
-                   << "Or create a 'links.txt' with Spotify / Apple Music / YouTube Music / Deezer / Tidal URLs (one per line).\n"
+                   << "Or create a 'links.txt' with Spotify / Apple Music / YouTube / Deezer / Tidal / Qobuz / Plex URLs (one per line).\n"
                    << "Create additional subfolders under 'stations\\' for more stations on the radio wheel!\n"
                    << "Optional: place a square 'icon.png' and/or 'station.ini' in each station folder.\n";
         }
@@ -252,6 +255,8 @@ void StationManager::load_config() {
     cfg_.streaming.enabled = parse_bool(ini, "streaming.enabled", true);
     cfg_.streaming.mode = to_lower_ascii(parse_str(ini, "streaming.mode", "auto"));
     cfg_.streaming.ytdlp_path = parse_str(ini, "streaming.ytdlp_path", "");
+    cfg_.streaming.plex_url = parse_str(ini, "streaming.plex_url", "");
+    cfg_.streaming.plex_token = parse_str(ini, "streaming.plex_token", "");
     cfg_.streaming.mod_dir = base_dir_;
     cfg_.streaming.backend_url = parse_str(ini, "streaming.backend_url", "http://127.0.0.1:8000");
     cfg_.streaming.format = parse_str(ini, "streaming.format", "mp3");
@@ -479,7 +484,7 @@ void StationManager::publish_now_playing(int idx) {
     auto& st = stations_[idx];
     if (st.order.empty()) {
         if (st.has_stream_links) {
-            engine::set_station_song(idx, "Syncing stream...", "Spotify / Apple / YT / Deezer / Tidal");
+            engine::set_station_song(idx, "Syncing stream...", "Spotify / Apple / YT / Qobuz / Plex");
         } else {
             engine::set_station_song(idx, st.name, "No Tracks");
         }

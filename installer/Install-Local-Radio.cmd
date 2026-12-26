@@ -178,8 +178,9 @@ function Ensure-LinksFile([string]$StationsDir, [string]$StationName = 'Streamin
     if (-not (Test-Path -LiteralPath $linksPath -PathType Leaf)) {
         $template = @(
             '# GTA VI Local Radio - Streaming Links',
-            '# Paste Spotify, Apple Music, YouTube / YouTube Music, Deezer, or Tidal links below (one URL per line).',
+            '# Paste Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, Qobuz, or Plex links below (one URL per line).',
             '# Works out of the box with zero server, zero API keys, and zero cookies!',
+            '# For Plex: set plex_url and plex_token under [streaming] in local_radio.ini (no yt-dlp needed!).',
             '# Lines starting with # are ignored. Save this file and launch GTA VI (or press F9 in-game to rescan).',
             '#',
             '# Examples (remove the leading # to enable):',
@@ -188,6 +189,8 @@ function Ensure-LinksFile([string]$StationsDir, [string]$StationName = 'Streamin
             '# https://music.youtube.com/watch?v=dQw4w9WgXcQ',
             '# https://www.deezer.com/us/playlist/example-id',
             '# https://tidal.com/browse/track/example-id',
+            '# https://open.qobuz.com/track/12345678',
+            '# plex://playlist/42',
             ''
         ) -join "`r`n"
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -336,7 +339,7 @@ function Do-Install {
             'Optional per-station files:',
             '  icon.png     - Any square image (auto-resized to 256x256) for the wheel icon.',
             '  station.ini  - Optional overrides: name=, shuffle=, volume=, radio_clock=, pause_with_radio=',
-            '  links.txt    - Spotify / Apple Music / YouTube / Deezer / Tidal URLs (one per line; works zero-server!)'
+            '  links.txt    - Spotify / Apple / YouTube / Deezer / Tidal / Qobuz / Plex URLs (one per line; zero-server!)'
         ) -join "`r`n"
         Set-Content -LiteralPath (Join-Path $starter 'PUT_MUSIC_HERE.txt') -Value $guide -Encoding UTF8
     }
@@ -344,7 +347,7 @@ function Do-Install {
     $ytdlpPath = Join-Path $targetDir 'tools\yt-dlp.exe'
     $ytdlpInstalled = Test-Path -LiteralPath $ytdlpPath -PathType Leaf
     Write-Host ''
-    $enableStream = Read-Host 'Enable zero-server streaming links (Spotify/Apple/YT/Deezer/Tidal via yt-dlp.exe)? (Y/n)'
+    $enableStream = Read-Host 'Enable zero-server streaming links (Spotify/Apple/YT/Deezer/Tidal/Qobuz via yt-dlp.exe)? (Y/n)'
     $primaryLinks = $null
     if ($enableStream -ine 'n') {
         if ($ytdlpInstalled) {
@@ -509,7 +512,7 @@ try {
     Show-Header
     while ($true) {
         Write-Host '  [1] Install / Update Local Radio'
-        Write-Host '  [2] Open / Edit links.txt (add Spotify / Apple / YT / Deezer / Tidal links)'
+        Write-Host '  [2] Open / Edit links.txt (add Spotify / Apple / YT / Deezer / Tidal / Qobuz / Plex links)'
         Write-Host '  [3] Open Stations Folder (add local music files)'
         Write-Host '  [4] Install / Update yt-dlp.exe (for zero-server streaming links)'
         Write-Host '  [5] Uninstall Local Radio (keeps your music & links safe)'
