@@ -1590,6 +1590,12 @@ private:
                     + "]}}}";
                 send_response(c, 200, "OK", "application/json", resp);
             }
+        } else if (method == "GET" && path.rfind("/yt-audio/", 0) == 0) {
+            // Serve mock direct HTTPS audio bytes for batched yt-dlp -> native WinHTTP download test
+            std::string tail = path.substr(10); // "<vid>.m4a"
+            size_t dot = tail.rfind('.');
+            std::string vid = (dot == std::string::npos) ? tail : tail.substr(0, dot);
+            send_response(c, 200, "OK", "audio/mp4", "MOCK_WINHTTP_M4A_" + vid);
         } else if (method == "GET" && path.rfind("/yt/oembed?", 0) == 0) {
             std::string resp = R"JSON({
                 "title": "Alison",
@@ -1841,19 +1847,28 @@ void test_direct_mode_auto_fallback_and_ytdlp() {
         assert(pl.tracks[0].title == "Alison");
     }
 
-    // 5. find_ytdlp_executable checks configured path, mod_dir/tools/yt-dlp.exe, and mod_dir/yt-dlp.exe
+    // 5. find_ytdlp_executable checks configured path, one-folder tools/yt-dlp/yt-dlp.exe, legacy tools/yt-dlp.exe
     {
         auto fake_mod = tmp_dir / "fake_mod";
         std::filesystem::create_directories(fake_mod / "tools", ec);
         auto tools_yt = fake_mod / "tools" / "yt-dlp.exe";
         { std::ofstream f(tools_yt, std::ios::binary); f << "MZ"; }
         assert(lr::find_ytdlp_executable("", fake_mod) == tools_yt);
+
+        // One-folder tools/yt-dlp/yt-dlp.exe takes priority over legacy single-file tools/yt-dlp.exe
+        std::filesystem::create_directories(fake_mod / "tools" / "yt-dlp", ec);
+        auto onedir_yt = fake_mod / "tools" / "yt-dlp" / "yt-dlp.exe";
+        { std::ofstream f(onedir_yt, std::ios::binary); f << "MZ"; }
+        assert(lr::find_ytdlp_executable("", fake_mod) == onedir_yt);
         assert(lr::find_ytdlp_executable(lr::wide_to_utf8(self_exe.wstring()), fake_mod) == self_exe);
     }
 
     // 6. End-to-end SabrinaSync "auto" fallback when backend returns 503 -> Direct Mode
+    //    (tests batched yt-dlp URL resolution -> native WinHTTP download for track 1,
+    //     plus automatic fallback to yt-dlp download for track 2!)
     MockDirectServer server;
     assert(server.start());
+    SetEnvironmentVariableA("LR_TEST_BATCH_BASE_URL", server.base_url().c_str());
 
     auto st_dir = tmp_dir / "Shoegaze FM";
     std::filesystem::create_directories(st_dir, ec);
@@ -1886,6 +1901,7 @@ void test_direct_mode_auto_fallback_and_ytdlp() {
     assert(dl1 == 2);
     assert(ready_tracks.size() == 2);
     assert(server.count_path_prefix("GET", "/api/health") == 1);
+    assert(server.count_path_prefix("GET", "/yt-audio/MV_3Dpw-BRY.m4a") == 1);
 
     const auto& red = tiny_red_png();
     const auto& blue = tiny_blue_png();
@@ -1902,16 +1918,17 @@ void test_direct_mode_auto_fallback_and_ytdlp() {
 
         std::string payload = read_file_bytes(p);
         if (p.filename() == "Kavinsky - Nightcall.m4a") {
-            assert(payload == "MOCK_M4A_AUDIO_MV_3Dpw-BRY");
+            assert(payload == "MOCK_WINHTTP_M4A_MV_3Dpw-BRY"); // downloaded natively via WinHTTP!
             saw_nightcall = true;
         } else if (p.filename() == "Slowdive - Alison.m4a") {
-            assert(payload == "MOCK_M4A_AUDIO_goodStudio1");
+            assert(payload == "MOCK_M4A_AUDIO_goodStudio1");   // omitted from batch -> fallback yt-dlp!
             saw_alison = true;
         } else {
             assert(false && "Unexpected Direct Mode downloaded filename");
         }
     }
     assert(saw_nightcall && saw_alison);
+    SetEnvironmentVariableA("LR_TEST_BATCH_BASE_URL", nullptr);
 
     // Station icon.jpg downloaded from playlist cover
     assert(std::filesystem::is_regular_file(st_dir / "icon.jpg"));
@@ -2255,18 +2272,90 @@ void test_plex_direct_sync_without_ytdlp() {
     std::printf("[PASS] Plex Direct Sync E2E (X-Plex-Token, FLAC/MP3, album expansion, sidecar art, NO yt-dlp needed)\n");
 }
 
+void test_wheel_ordering() {
+    using lr::engine::TestWheelItem;
+    using lr::engine::WheelOrder;
+
+    std::vector<TestWheelItem> vanilla = {
+        { 0x101, "Afro Bank FM", false, false, 0 },
+        { 0x102, "Back Country Radio", false, false, 0 },
+        { 0x103, "Symphony FM", false, false, 0 },
+        { 0x104, "The Wipe", false, false, 0 },
+        { 0x105, "VCRR", false, false, 0 },
+    };
+
+    std::vector<TestWheelItem> custom = {
+        { 0x201, "Zebra FM", true, false, 0 },
+        { 0x202, "Souvlaki", true, false, 0 },
+        { 0x203, "90s Hip-Hop", true, false, 0 },
+        { 0x204, "Custom Radio", true, false, 0 },
+    };
+
+    // 1. Alphabetical: 90s -> Afro -> Back Country -> Custom -> Souvlaki -> Symphony -> The Wipe -> VCRR -> Zebra
+    {
+        auto got = lr::engine::test_order_wheel_items(vanilla, custom, WheelOrder::Alphabetical);
+        std::vector<uintptr_t> expected = { 0x203, 0x101, 0x102, 0x204, 0x202, 0x103, 0x104, 0x105, 0x201 };
+        assert(got == expected);
+    }
+
+    // 2. First: all custom A->Z first, then vanilla
+    {
+        auto got = lr::engine::test_order_wheel_items(vanilla, custom, WheelOrder::First);
+        std::vector<uintptr_t> expected = { 0x203, 0x204, 0x202, 0x201, 0x101, 0x102, 0x103, 0x104, 0x105 };
+        assert(got == expected);
+    }
+
+    // 3. Last: all vanilla first, then custom A->Z
+    {
+        auto got = lr::engine::test_order_wheel_items(vanilla, custom, WheelOrder::Last);
+        std::vector<uintptr_t> expected = { 0x101, 0x102, 0x103, 0x104, 0x105, 0x203, 0x204, 0x202, 0x201 };
+        assert(got == expected);
+    }
+
+    // 4. Per-station manual order override (`order = 1` pins Zebra FM to slot 1)
+    {
+        auto custom_pinned = custom;
+        custom_pinned[0].has_manual_order = true;
+        custom_pinned[0].manual_order = 1;
+        auto got = lr::engine::test_order_wheel_items(vanilla, custom_pinned, WheelOrder::Alphabetical);
+        assert(got.front() == 0x201);
+        assert(got.size() == vanilla.size() + custom.size());
+    }
+
+    std::printf("[PASS] Radio wheel ordering (alphabetical, first, last, per-station manual order)\n");
+}
+
 // Self-mocking PE helper mode so tests exercise real CreateProcessW(ytdlp_exe, ...) without cmd.exe
 int maybe_run_mock_ytdlp(int argc, char** argv) {
     if (argc < 2) return -1;
     std::string first = argv[1];
     if (first == "--no-playlist") {
+        bool is_batch_print = false;
         std::string out_tmpl;
-        std::string url = argv[argc - 1];
-        for (int i = 1; i + 1 < argc; ++i) {
-            if (std::string(argv[i]) == "-o") {
-                out_tmpl = argv[i + 1];
-            }
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--skip-download") is_batch_print = true;
+            if (a == "-o" && i + 1 < argc) out_tmpl = argv[i + 1];
         }
+
+        if (is_batch_print) {
+            char base_buf[512]{};
+            DWORD n = GetEnvironmentVariableA("LR_TEST_BATCH_BASE_URL", base_buf, sizeof(base_buf));
+            if (n == 0 || n >= sizeof(base_buf)) return 0; // empty -> exercises fallback path
+            std::string base(base_buf, n);
+            for (int i = 1; i < argc; ++i) {
+                std::string vid = lr::extract_youtube_video_id(argv[i]);
+                if (vid == "MV_3Dpw-BRY") {
+                    std::printf("%s\tm4a\thttps\tMockAgent/1.0\t%s/yt-audio/%s.m4a\n",
+                                vid.c_str(), base.c_str(), vid.c_str());
+                }
+                // Deliberately omit goodStudio1 so the test also proves automatic yt-dlp fallback!
+            }
+            std::fflush(stdout);
+            return 0;
+        }
+
+        std::string url = argv[argc - 1];
         std::string vid = lr::extract_youtube_video_id(url);
         if (vid == "sleepTest01") {
             for (int i = 0; i < 200; ++i) {
@@ -2317,6 +2406,7 @@ int main(int argc, char** argv) {
     test_direct_resolver_mock_http();
     test_direct_mode_auto_fallback_and_ytdlp();
     test_plex_direct_sync_without_ytdlp();
+    test_wheel_ordering();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

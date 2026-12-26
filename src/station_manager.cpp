@@ -163,7 +163,7 @@ void StationManager::ensure_default_files() {
               << "# Each subfolder inside 'stations' becomes its own radio station on the wheel.\n"
               << "# Optional per-station files inside each subfolder:\n"
               << "#   icon.png (or logo.png) -> custom 256x256 wheel icon\n"
-              << "#   station.ini            -> override name=, shuffle=, volume=, radio_clock=, pause_with_radio=\n"
+              << "#   station.ini            -> override name=, shuffle=, volume=, radio_clock=, pause_with_radio=, order=\n"
               << "#   links.txt              -> optional Spotify/Apple/YouTube/Deezer/Tidal/Qobuz/Plex URLs\n\n"
               << "[general]\n"
               << "stations_dir = stations\n"
@@ -173,7 +173,9 @@ void StationManager::ensure_default_files() {
               << "album_art = true\n"
               << "show_hud = true\n"
               << "hud_x = 0.50\n"
-              << "hud_y = 0.285\n\n"
+              << "hud_y = 0.285\n"
+              << "# Radio wheel placement for custom stations: alphabetical, first, last, or default\n"
+              << "wheel_order = alphabetical\n\n"
               << "[audio]\n"
               << "volume = 1.0\n"
               << "normalize_lufs = true\n"
@@ -240,6 +242,18 @@ void StationManager::load_config() {
     cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
     cfg_.hud_x = parse_float(ini, "general.hud_x", 0.50f, 0.10f, 0.90f);
     cfg_.hud_y = parse_float(ini, "general.hud_y", 0.285f, 0.05f, 0.90f);
+    {
+        std::string wo = to_lower_ascii(parse_str(ini, "general.wheel_order", "alphabetical"));
+        if (wo == "first" || wo == "start" || wo == "front") {
+            cfg_.wheel_order = engine::WheelOrder::First;
+        } else if (wo == "last" || wo == "end") {
+            cfg_.wheel_order = engine::WheelOrder::Last;
+        } else if (wo == "default" || wo == "legacy" || wo == "vcrr") {
+            cfg_.wheel_order = engine::WheelOrder::Default;
+        } else {
+            cfg_.wheel_order = engine::WheelOrder::Alphabetical;
+        }
+    }
     cfg_.master_volume = parse_float(ini, "audio.volume", 1.0f, 0.0f, 3.0f);
     cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", true);
     cfg_.target_lufs = parse_float(ini, "audio.target_lufs", -14.0f, -24.0f, -8.0f);
@@ -457,6 +471,10 @@ std::vector<engine::StationInit> StationManager::initialize() {
         init.id = st.id;
         init.display_name = st.name;
         init.icon_rgba = load_or_generate_station_icon(st.dir, st.name, idx);
+        if (st_ini.find("order") != st_ini.end()) {
+            init.has_manual_order = true;
+            init.manual_order = parse_int(st_ini, "order", 1, -1000, 1000);
+        }
 
         Logger::write("station[%d]: '%s' (%zu tracks%s, shuffle=%d, radio_clock=%d, vol=%.2f)",
                       idx, st.name.c_str(), st.tracks.size(),
@@ -603,6 +621,81 @@ void StationManager::stop() {
     std::lock_guard<std::mutex> lk(mu_);
     save_state();
     loudness_.save();
+}
+
+int StationManager::presync_now() {
+    ensure_default_files();
+    load_config();
+
+    if (!cfg_.streaming.enabled) {
+        std::printf("[Pre-Sync] Streaming is disabled in local_radio.ini (streaming.enabled = false).\n");
+        std::fflush(stdout);
+        return 0;
+    }
+
+    std::vector<std::filesystem::path> dirs;
+    std::error_code ec;
+    if (std::filesystem::is_directory(cfg_.stations_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(cfg_.stations_dir, ec)) {
+            if (entry.is_directory(ec)) dirs.push_back(entry.path());
+        }
+    }
+    std::sort(dirs.begin(), dirs.end());
+    if (dirs.empty() && std::filesystem::is_directory(cfg_.stations_dir, ec) &&
+        station_has_stream_links(cfg_.stations_dir)) {
+        dirs.push_back(cfg_.stations_dir);
+    }
+
+    std::vector<SyncStation> sync_stations;
+    for (const auto& d : dirs) {
+        if (!station_has_stream_links(d)) continue;
+        SyncStation ss;
+        ss.station_idx = static_cast<int>(sync_stations.size());
+        ss.dir = d;
+        auto st_ini = parse_ini(d / "station.ini");
+        ss.name = parse_str(st_ini, "name", wide_to_utf8(d.filename().wstring()));
+        sync_stations.push_back(std::move(ss));
+    }
+
+    if (sync_stations.empty()) {
+        std::printf("[Pre-Sync] No stations with active URLs in links.txt were found under:\n  %s\n",
+                    wide_to_utf8(cfg_.stations_dir.wstring()).c_str());
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (!is_valid_session_id(cfg_.streaming.session_id)) {
+        cfg_.streaming.session_id = generate_session_id();
+        persist_session_id(base_dir_ / "local_radio.ini", cfg_.streaming.session_id, true);
+    }
+    // Pre-sync runs before launching GTA VI so no in-game cooldown is needed
+    cfg_.streaming.direct_pace_ms = 0;
+
+    std::printf("[Pre-Sync] Found %zu streaming station(s). Syncing tracks now...\n", sync_stations.size());
+    for (const auto& ss : sync_stations) {
+        auto links = parse_links_file(ss.dir / L"links.txt");
+        std::printf("  - %s (%zu link(s))\n", ss.name.c_str(), links.size());
+    }
+    std::fflush(stdout);
+
+    auto station_names = std::make_shared<std::vector<std::string>>();
+    station_names->reserve(sync_stations.size());
+    for (const auto& ss : sync_stations) station_names->push_back(ss.name);
+
+    sabrina_sync_.configure(cfg_.streaming, [station_names](int idx, const std::filesystem::path& p) {
+        const char* sname = (idx >= 0 && idx < static_cast<int>(station_names->size()))
+            ? (*station_names)[static_cast<size_t>(idx)].c_str()
+            : "Station";
+        std::printf("  [OK] [%s] %s\n", sname, wide_to_utf8(p.filename().wstring()).c_str());
+        std::fflush(stdout);
+    });
+    sabrina_sync_.set_stations(std::move(sync_stations));
+
+    std::atomic<bool> run_flag{true};
+    int count = sabrina_sync_.sync_once(run_flag);
+    std::printf("[Pre-Sync] Done! Downloaded %d new track(s). Cached tracks will load instantly in-game.\n", count);
+    std::fflush(stdout);
+    return count;
 }
 
 void StationManager::switch_to_station(int idx) {

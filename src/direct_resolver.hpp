@@ -5,6 +5,7 @@
 #include <atomic>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lr {
@@ -66,12 +67,28 @@ std::string match_youtube_video_id(const ResolvedTrack& track,
 
 // Locate yt-dlp.exe by checking:
 //  1) `configured_path` (if non-empty)
-//  2) `<mod_dir>/tools/yt-dlp.exe`
-//  3) `<mod_dir>/yt-dlp.exe`
-//  4) `yt-dlp.exe` on system PATH via SearchPathW
+//  2) `<mod_dir>/tools/yt-dlp/yt-dlp.exe` (one-folder build — zero PyInstaller temp unpacking)
+//  3) `<mod_dir>/tools/yt-dlp.exe` (legacy one-file build)
+//  4) `<mod_dir>/yt-dlp.exe`
+//  5) `yt-dlp.exe` on system PATH via SearchPathW
 // Returns empty path if not found.
 std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
                                             const std::filesystem::path& mod_dir);
+
+struct ResolvedAudioStream {
+    std::string video_id;
+    std::string url;
+    std::string ext;
+    std::string user_agent;
+};
+
+// Resolve direct HTTPS audio stream URLs for a batch of validated 11-character YouTube video IDs
+// in ONE single yt-dlp process (zero per-track spawns; downloaded via native C++ WinHTTP).
+std::unordered_map<std::string, ResolvedAudioStream>
+resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
+                                 const std::vector<std::string>& video_ids,
+                                 const std::atomic<bool>& running,
+                                 std::string* out_err = nullptr);
 
 // Download audio for a strictly validated 11-character YouTube video ID using yt-dlp.exe
 // launched directly via CreateProcessW (CREATE_NO_WINDOW, never cmd /c).

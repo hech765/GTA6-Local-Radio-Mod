@@ -217,47 +217,135 @@ function Find-LinksFiles([string]$StationsDir) {
     return ,$found
 }
 
+function Get-InstalledYtDlpPath([string]$TargetDir) {
+    $onedir = Join-Path $TargetDir 'tools\yt-dlp\yt-dlp.exe'
+    if (Test-Path -LiteralPath $onedir -PathType Leaf) { return $onedir }
+    $legacy = Join-Path $TargetDir 'tools\yt-dlp.exe'
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+    return $null
+}
+
 function Install-YtDlp([string]$TargetDir) {
-    $ytdlpUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+    # Use official one-folder yt-dlp_win.zip (extracted once to tools\yt-dlp\) instead of the
+    # single-file PyInstaller .exe so there is ZERO %TEMP%\_MEI unpacking and ZERO Windows Defender
+    # re-scan lag during playlist sync!
+    $ytdlpZipUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip'
     $toolsDir = Join-Path $TargetDir 'tools'
-    $destExe = Join-Path $toolsDir 'yt-dlp.exe'
-    $tempFile = Join-Path $env:TEMP ('yt_dlp_dl_' + [guid]::NewGuid().ToString('N') + '.exe')
+    $destDir = Join-Path $toolsDir 'yt-dlp'
+    $destExe = Join-Path $destDir 'yt-dlp.exe'
+    $legacyExe = Join-Path $toolsDir 'yt-dlp.exe'
+    $tempZip = Join-Path $env:TEMP ('yt_dlp_win_' + [guid]::NewGuid().ToString('N') + '.zip')
+    $tempExtract = Join-Path $env:TEMP ('yt_dlp_ext_' + [guid]::NewGuid().ToString('N'))
     $prevProgress = $ProgressPreference
     try {
         if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) {
             New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
         }
-        Write-Host 'Downloading official yt-dlp.exe from GitHub (for zero-server streaming links)...' -ForegroundColor Cyan
+        Write-Host 'Downloading official yt-dlp_win.zip (one-folder build — zero temp unpacking lag)...' -ForegroundColor Cyan
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $ytdlpUrl -OutFile $tempFile -UseBasicParsing
+        Invoke-WebRequest -Uri $ytdlpZipUrl -OutFile $tempZip -UseBasicParsing
 
-        $info = Get-Item -LiteralPath $tempFile
+        $zipInfo = Get-Item -LiteralPath $tempZip
+        if ($zipInfo.Length -lt 1048576) {
+            throw 'Downloaded yt-dlp_win.zip is unexpectedly small.'
+        }
+
+        Write-Host 'Extracting yt-dlp_win.zip...' -ForegroundColor DarkGray
+        New-Item -ItemType Directory -Force -Path $tempExtract | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($tempZip, $tempExtract)
+
+        # Handle both flat zip (yt-dlp.exe at root) and single-subfolder zip (yt-dlp_win\yt-dlp.exe)
+        $srcRoot = $tempExtract
+        if (-not (Test-Path -LiteralPath (Join-Path $srcRoot 'yt-dlp.exe') -PathType Leaf)) {
+            $subDirs = @(Get-ChildItem -LiteralPath $tempExtract -Directory -ErrorAction SilentlyContinue)
+            if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName 'yt-dlp.exe') -PathType Leaf)) {
+                $srcRoot = $subDirs[0].FullName
+            }
+        }
+        $candExe = Join-Path $srcRoot 'yt-dlp.exe'
+        if (-not (Test-Path -LiteralPath $candExe -PathType Leaf)) {
+            throw 'Extracted yt-dlp_win.zip did not contain yt-dlp.exe.'
+        }
         $hdr = New-Object byte[] 2
-        $fs = [System.IO.File]::OpenRead($tempFile)
-        try {
-            $read = $fs.Read($hdr, 0, 2)
-        } finally {
-            $fs.Dispose()
-        }
-        if ($info.Length -lt 1048576 -or $read -lt 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
-            throw 'Downloaded yt-dlp.exe failed validation (missing PE header or file too small).'
+        $fs = [System.IO.File]::OpenRead($candExe)
+        try { $read = $fs.Read($hdr, 0, 2) } finally { $fs.Dispose() }
+        if ($read -lt 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+            throw 'Extracted yt-dlp.exe failed PE header validation.'
         }
 
-        Copy-Item -LiteralPath $tempFile -Destination $destExe -Force
-        $sizeMB = [math]::Round($info.Length / 1048576, 1)
-        Write-Host "Installed yt-dlp.exe ($sizeMB MB) -> $destExe" -ForegroundColor Green
+        if (Test-Path -LiteralPath $destDir -PathType Container) {
+            Remove-Item -LiteralPath $destDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+        Copy-Item -Path (Join-Path $srcRoot '*') -Destination $destDir -Recurse -Force
+
+        # Clean up legacy single-file tools\yt-dlp.exe now that one-folder build is installed
+        if (Test-Path -LiteralPath $legacyExe -PathType Leaf) {
+            Remove-Item -LiteralPath $legacyExe -Force -ErrorAction SilentlyContinue
+        }
+
+        $sizeMB = [math]::Round($zipInfo.Length / 1048576, 1)
+        Write-Host "Installed yt-dlp one-folder build ($sizeMB MB) -> $destExe" -ForegroundColor Green
         return $true
     } catch {
         Write-Host ''
-        Write-Host "WARNING: Could not install yt-dlp.exe: $($_.Exception.Message)" -ForegroundColor Yellow
-        Write-Host 'The main Local Radio mod still works normally for local music files.' -ForegroundColor DarkGray
-        Write-Host "You can retry anytime via option [4] or manually place yt-dlp.exe in: $toolsDir" -ForegroundColor DarkGray
+        Write-Host "WARNING: Could not install yt-dlp_win.zip: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host 'The main Local Radio mod still works normally for local music files & Plex.' -ForegroundColor DarkGray
+        Write-Host "You can retry anytime via option [4] or manually extract yt-dlp_win.zip into: $destDir" -ForegroundColor DarkGray
         return $false
     } finally {
         $ProgressPreference = $prevProgress
-        if (Test-Path -LiteralPath $tempFile -PathType Leaf) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempZip -PathType Leaf) {
+            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $tempExtract -PathType Container) {
+            Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-PreSync([string]$TargetDir) {
+    $asiPath = Join-Path $TargetDir $AsiName
+    if (-not (Test-Path -LiteralPath $asiPath -PathType Leaf)) {
+        Write-Host "ERROR: $AsiName is not installed in $TargetDir. Run option [1] Install first." -ForegroundColor Red
+        return
+    }
+    Write-Host ''
+    Write-Host 'Pre-syncing links.txt before launching GTA VI (0% CPU lag in-game)...' -ForegroundColor Cyan
+    Write-Host 'This uses the exact same matcher, cache, and cover art engine as the mod.' -ForegroundColor DarkGray
+    Write-Host ''
+
+    # Run inside a child PowerShell process so local_radio.asi is completely unloaded right after exit
+    $childScript = @'
+param([string]$AsiPath, [string]$ModDir)
+$env:LOCAL_RADIO_PRESYNC = '1'
+$escapedAsi = $AsiPath.Replace('\', '\\').Replace('"', '\"')
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public static class LocalRadioPreSyncHost {
+    [DllImport("$escapedAsi", EntryPoint="local_radio_presync_w", CallingConvention=CallingConvention.Cdecl, CharSet=CharSet.Unicode)]
+    public static extern int Run(string modDir);
+}
+"@
+Add-Type -TypeDefinition $code
+$rc = [LocalRadioPreSyncHost]::Run($ModDir)
+if ($rc -lt 0) { exit 1 }
+exit 0
+'@
+    $tempPs = Join-Path $env:TEMP ('lr_presync_' + [guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        Set-Content -LiteralPath $tempPs -Value $childScript -Encoding UTF8
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tempPs $asiPath $TargetDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ''
+            Write-Host "Pre-sync exited with code $LASTEXITCODE. Check $(Join-Path $TargetDir 'local_radio_presync.log') for details." -ForegroundColor Yellow
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempPs -PathType Leaf) {
+            Remove-Item -LiteralPath $tempPs -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -338,24 +426,29 @@ function Do-Install {
             '',
             'Optional per-station files:',
             '  icon.png     - Any square image (auto-resized to 256x256) for the wheel icon.',
-            '  station.ini  - Optional overrides: name=, shuffle=, volume=, radio_clock=, pause_with_radio=',
+            '  station.ini  - Optional overrides: name=, shuffle=, volume=, radio_clock=, pause_with_radio=, order=',
             '  links.txt    - Spotify / Apple / YouTube / Deezer / Tidal / Qobuz / Plex URLs (one per line; zero-server!)'
         ) -join "`r`n"
         Set-Content -LiteralPath (Join-Path $starter 'PUT_MUSIC_HERE.txt') -Value $guide -Encoding UTF8
     }
 
-    $ytdlpPath = Join-Path $targetDir 'tools\yt-dlp.exe'
-    $ytdlpInstalled = Test-Path -LiteralPath $ytdlpPath -PathType Leaf
+    $onedirExe = Join-Path $targetDir 'tools\yt-dlp\yt-dlp.exe'
+    $legacyExe = Join-Path $targetDir 'tools\yt-dlp.exe'
+    $onedirInstalled = Test-Path -LiteralPath $onedirExe -PathType Leaf
+    $legacyInstalled = Test-Path -LiteralPath $legacyExe -PathType Leaf
     Write-Host ''
-    $enableStream = Read-Host 'Enable zero-server streaming links (Spotify/Apple/YT/Deezer/Tidal/Qobuz via yt-dlp.exe)? (Y/n)'
+    $enableStream = Read-Host 'Enable zero-server streaming links (Spotify/Apple/YT/Deezer/Tidal/Qobuz via yt-dlp)? (Y/n)'
     $primaryLinks = $null
     if ($enableStream -ine 'n') {
-        if ($ytdlpInstalled) {
-            Write-Host "Found existing yt-dlp.exe at $ytdlpPath" -ForegroundColor DarkGray
-            $updYt = Read-Host 'Update existing yt-dlp.exe to latest? (y/N)'
+        if ($onedirInstalled) {
+            Write-Host "Found existing one-folder yt-dlp at $onedirExe" -ForegroundColor DarkGray
+            $updYt = Read-Host 'Update existing yt-dlp to latest? (y/N)'
             if ($updYt -ieq 'y') {
                 $null = Install-YtDlp $targetDir
             }
+        } elseif ($legacyInstalled) {
+            Write-Host 'Upgrading legacy single-file yt-dlp.exe to faster one-folder yt-dlp_win.zip (fixes Defender lag)...' -ForegroundColor Yellow
+            $null = Install-YtDlp $targetDir
         } else {
             $null = Install-YtDlp $targetDir
         }
@@ -367,15 +460,15 @@ function Do-Install {
         }
     }
 
-    $ytdlpReady = Test-Path -LiteralPath $ytdlpPath -PathType Leaf
+    $ytdlpActive = Get-InstalledYtDlpPath $targetDir
     Write-Host ''
     Write-Host '============================================================' -ForegroundColor Green
     Write-Host '  Installed successfully!' -ForegroundColor Green
     Write-Host '============================================================' -ForegroundColor Green
     Write-Host "  Plugin:   $(Join-Path $targetDir $AsiName)"
     Write-Host "  Stations: $stationsDir"
-    if ($ytdlpReady) {
-        Write-Host "  yt-dlp:   $ytdlpPath (zero-server streaming links ready)"
+    if ($ytdlpActive) {
+        Write-Host "  yt-dlp:   $ytdlpActive (zero-server streaming links ready)"
     } else {
         Write-Host '  yt-dlp:   Not installed (run option [4] anytime for zero-server streaming links)' -ForegroundColor DarkGray
     }
@@ -475,6 +568,13 @@ function Do-OpenStations {
     Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
 }
 
+function Do-PreSync {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    Invoke-PreSync $targetDir
+}
+
 function Do-Uninstall {
     $runnerDir = Pick-RunnerFolder
     if (-not $runnerDir) { return }
@@ -486,7 +586,7 @@ function Do-Uninstall {
     }
     try {
         Remove-Item -LiteralPath $destAsi -Force
-        foreach ($extra in @('local_radio.log', 'loudness_cache.tsv', 'state.ini')) {
+        foreach ($extra in @('local_radio.log', 'local_radio_presync.log', 'loudness_cache.tsv', 'state.ini')) {
             $p = Join-Path $targetDir $extra
             if (Test-Path -LiteralPath $p -PathType Leaf) {
                 Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
@@ -495,6 +595,10 @@ function Do-Uninstall {
         $ytdlpFile = Join-Path $targetDir 'tools\yt-dlp.exe'
         if (Test-Path -LiteralPath $ytdlpFile -PathType Leaf) {
             Remove-Item -LiteralPath $ytdlpFile -Force -ErrorAction SilentlyContinue
+        }
+        $ytdlpDir = Join-Path $targetDir 'tools\yt-dlp'
+        if (Test-Path -LiteralPath $ytdlpDir -PathType Container) {
+            Remove-Item -LiteralPath $ytdlpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         $toolsDir = Join-Path $targetDir 'tools'
         if ((Test-Path -LiteralPath $toolsDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $toolsDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
@@ -514,8 +618,9 @@ try {
         Write-Host '  [1] Install / Update Local Radio'
         Write-Host '  [2] Open / Edit links.txt (add Spotify / Apple / YT / Deezer / Tidal / Qobuz / Plex links)'
         Write-Host '  [3] Open Stations Folder (add local music files)'
-        Write-Host '  [4] Install / Update yt-dlp.exe (for zero-server streaming links)'
-        Write-Host '  [5] Uninstall Local Radio (keeps your music & links safe)'
+        Write-Host '  [4] Install / Update yt-dlp (fast one-folder build for streaming links)'
+        Write-Host '  [5] Pre-Sync links.txt now (download tracks before launching GTA VI)'
+        Write-Host '  [6] Uninstall Local Radio (keeps your music & links safe)'
         Write-Host '  [0] Exit'
         Write-Host ''
         $choice = Read-Host 'Choose an option [1]'
@@ -526,7 +631,8 @@ try {
             '2' { Do-OpenLinks }
             '3' { Do-OpenStations }
             '4' { Do-InstallYtDlp }
-            '5' { Do-Uninstall }
+            '5' { Do-PreSync }
+            '6' { Do-Uninstall }
             '0' { exit 0 }
             default { Write-Host 'Invalid choice.' -ForegroundColor Red }
         }

@@ -87,6 +87,14 @@ std::atomic<int> g_station_count{0};
 StationRuntime g_st[kMaxStations];
 WheelRow g_rows[kMaxStations];
 
+struct WheelRankEntry {
+    uintptr_t st_ptr = 0;
+    int32_t rank = 0;
+};
+constexpr size_t kMaxWheelRanks = 256;
+WheelRankEntry g_wheel_ranks[kMaxWheelRanks]{};
+std::atomic<size_t> g_wheel_rank_count{0};
+
 std::atomic<uint32_t> g_model_name_key{0};
 std::atomic<uintptr_t> g_orig_resolve{0};
 std::atomic<uintptr_t> g_orig_title_key{0};
@@ -224,6 +232,157 @@ void __stdcall row_scan_hook(uintptr_t rows, uint16_t count, uint32_t hash, uint
         }
     }
     wd(out + 4, NO_TEXT_KEY);
+}
+
+// ---- 1b. Radio Wheel Order Comparator Replacement ----
+inline int station_visibility_tier(uintptr_t st_ptr) {
+    if (!st_ptr) return 0;
+    uintptr_t a = rq(st_ptr + ST_ASSET);
+    if (!a) return 0;
+    uint32_t flags = rd(a + 0x01);
+    if ((flags & 0x0Cu) == 0x04u) return 1; // hidden / locked
+    if ((flags & 0x30u) == 0x10u) return 2; // disabled / non-wheel
+    return 0;
+}
+
+inline int32_t vanilla_sort_key(uintptr_t st_ptr) {
+    if (!st_ptr) return 0;
+    uintptr_t a = rq(st_ptr + ST_ASSET);
+    if (!a) return 0;
+    uint32_t flags = rd(a + 0x01);
+    int32_t pos = static_cast<int32_t>(rd(a + AS_WHEEL_POS));
+    if ((flags & 0x0Cu) == 0x04u) return pos + 100000;
+    if ((flags & 0x30u) == 0x10u) return pos + 2000000;
+    return pos;
+}
+
+inline int32_t lookup_visible_rank(uintptr_t st_ptr) {
+    size_t n = g_wheel_rank_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        if (g_wheel_ranks[i].st_ptr == st_ptr) return g_wheel_ranks[i].rank;
+    }
+    // Any station added dynamically after install sorts cleanly after known stations by vanilla key
+    return 100000 + vanilla_sort_key(st_ptr);
+}
+
+int __cdecl station_sort_cmp_hook(const uintptr_t* pa, const uintptr_t* pb) {
+    uintptr_t sa = pa ? *pa : 0;
+    uintptr_t sb = pb ? *pb : 0;
+    if (sa == sb) return 0;
+
+    int ta = station_visibility_tier(sa);
+    int tb = station_visibility_tier(sb);
+    if (ta != tb) return ta - tb;
+    if (ta != 0) return vanilla_sort_key(sa) - vanilla_sort_key(sb);
+
+    return lookup_visible_rank(sa) - lookup_visible_rank(sb);
+}
+
+std::string normalize_wheel_sort_name(const std::string& raw) {
+    std::string s = to_lower_ascii(trim(raw));
+    // Collapse whitespace for deterministic A-Z comparison
+    std::string out;
+    out.reserve(s.size());
+    bool prev_ws = false;
+    for (unsigned char c : s) {
+        if (c <= ' ') {
+            if (!out.empty() && !prev_ws) { out.push_back(' '); prev_ws = true; }
+        } else {
+            out.push_back(static_cast<char>(c));
+            prev_ws = false;
+        }
+    }
+    return out;
+}
+
+std::vector<TestWheelItem> build_ordered_wheel_list(const std::vector<TestWheelItem>& vanilla_in_order,
+                                                    const std::vector<TestWheelItem>& custom_items,
+                                                    WheelOrder mode) {
+    std::vector<TestWheelItem> sorted_custom = custom_items;
+    std::stable_sort(sorted_custom.begin(), sorted_custom.end(), [](const TestWheelItem& a, const TestWheelItem& b) {
+        if (a.has_manual_order != b.has_manual_order) return a.has_manual_order;
+        if (a.has_manual_order && a.manual_order != b.manual_order) return a.manual_order < b.manual_order;
+        return normalize_wheel_sort_name(a.name) < normalize_wheel_sort_name(b.name);
+    });
+
+    std::vector<TestWheelItem> auto_custom;
+    std::vector<TestWheelItem> manual_custom;
+    for (const auto& c : sorted_custom) {
+        if (c.has_manual_order) manual_custom.push_back(c);
+        else auto_custom.push_back(c);
+    }
+
+    std::vector<TestWheelItem> result;
+    result.reserve(vanilla_in_order.size() + custom_items.size());
+
+    if (mode == WheelOrder::First) {
+        result.insert(result.end(), auto_custom.begin(), auto_custom.end());
+        result.insert(result.end(), vanilla_in_order.begin(), vanilla_in_order.end());
+    } else if (mode == WheelOrder::Last || mode == WheelOrder::Default) {
+        result.insert(result.end(), vanilla_in_order.begin(), vanilla_in_order.end());
+        result.insert(result.end(), auto_custom.begin(), auto_custom.end());
+    } else {
+        // Alphabetical: preserve vanilla stations' native relative order and insert each custom
+        // station right before the first vanilla station whose display name comes after it A->Z.
+        result = vanilla_in_order;
+        for (const auto& c : auto_custom) {
+            std::string cname = normalize_wheel_sort_name(c.name);
+            auto insert_it = result.end();
+            for (auto it = result.begin(); it != result.end(); ++it) {
+                if (it->is_custom) continue;
+                std::string vname = normalize_wheel_sort_name(it->name);
+                if (!vname.empty() && cname < vname) {
+                    insert_it = it;
+                    break;
+                }
+            }
+            // Keep multiple custom stations inserted in the same gap sorted A->Z
+            while (insert_it != result.end() && insert_it->is_custom &&
+                   normalize_wheel_sort_name(insert_it->name) <= cname) {
+                ++insert_it;
+            }
+            result.insert(insert_it, c);
+        }
+    }
+
+    // Apply per-station `order = <1-based slot>` overrides cleanly on top
+    for (const auto& m : manual_custom) {
+        size_t pos = 0;
+        if (m.manual_order <= 1) pos = 0;
+        else pos = std::min<size_t>(static_cast<size_t>(m.manual_order - 1), result.size());
+        result.insert(result.begin() + static_cast<std::ptrdiff_t>(pos), m);
+    }
+    return result;
+}
+
+std::string resolve_vanilla_station_name(uintptr_t tab, uint16_t tab_n,
+                                         uintptr_t text_vt, uint32_t st_hash) {
+    uint32_t name_key = 0;
+    for (uint16_t i = 0; i < tab_n; ++i) {
+        uintptr_t row = tab + static_cast<size_t>(i) * ROW_SIZE;
+        if (rd(row) == st_hash) {
+            name_key = rd(row + 4);
+            break;
+        }
+    }
+    if (!name_key || name_key == NO_TEXT_KEY) return {};
+    uintptr_t fn_addr = g_orig_resolve.load(std::memory_order_acquire);
+    if (!fn_addr) return {};
+    using Fn = uintptr_t(__stdcall*)(uintptr_t, uint32_t, uintptr_t, uintptr_t);
+    uint64_t ctx = 0;
+    uintptr_t obj = reinterpret_cast<Fn>(fn_addr)(reinterpret_cast<uintptr_t>(&ctx), name_key, 0, 0);
+    if (!obj || !mem_readable(obj, 16) || rq(obj) != text_vt) return {};
+    uintptr_t str_ptr = rq(obj + 8);
+    if (!str_ptr || !mem_readable(str_ptr, 1)) return {};
+    std::string out;
+    out.reserve(64);
+    for (size_t k = 0; k < 127; ++k) {
+        if (!mem_readable(str_ptr + k, 1)) break;
+        char ch = static_cast<char>(rb(str_ptr + k));
+        if (ch == '\0') break;
+        out.push_back(ch);
+    }
+    return trim(std::move(out));
 }
 
 // ---- 2. Text / Song Label Hooks ----
@@ -777,7 +936,8 @@ bool write_vtable_slot(uintptr_t slot, uintptr_t value) {
 }
 
 // ---- Station cloning ----
-uintptr_t clone_station_from_template(uintptr_t r, uintptr_t tpl, uint32_t new_hash, int idx) {
+uintptr_t clone_station_from_template(uintptr_t r, uintptr_t tpl, uint32_t new_hash,
+                                      int32_t wheel_pos, int idx) {
     uint32_t count = station_count(r);
     uint32_t wheel = wheel_count(r);
     if (count >= 254) {
@@ -829,8 +989,9 @@ uintptr_t clone_station_from_template(uintptr_t r, uintptr_t tpl, uint32_t new_h
     std::memset(st_bytes + 0x3E7, 0, 0x60A - 0x3E7);
     wd(page + ST_SLOT, 0xFFFFFFFFu);
 
-    // Configure cloned asset: unique hash, no tracks, no mono/left-only submix effect
+    // Configure cloned asset: unique hash, wheel position, no tracks, no mono/left-only submix effect
     wd(page + AS_OFF + AS_HASH, new_hash);
+    wd(page + AS_OFF + AS_WHEEL_POS, static_cast<uint32_t>(wheel_pos));
     if (alen > 0x48) {
         wd(page + AS_OFF + 0x3C, 0);
         std::memset(as_bytes + 0x40, 0, alen - 0x40);
@@ -879,7 +1040,10 @@ bool is_game_ready(uintptr_t image) {
     return rq(image + G_TEX_SLOTS) != 0;
 }
 
-bool install_all(uintptr_t image, const std::vector<StationInit>& stations, StereoRingBuffer<>* ring) {
+bool install_all(uintptr_t image,
+                 const std::vector<StationInit>& stations,
+                 StereoRingBuffer<>* ring,
+                 WheelOrder wheel_order) {
     if (g_installed.load(std::memory_order_seq_cst)) return true;
     if (stations.empty()) return false;
 
@@ -1026,21 +1190,104 @@ bool install_all(uintptr_t image, const std::vector<StationInit>& stations, Ster
         Logger::write("engine: unexpected D3D layout word 0x%X (want 0x100); icons disabled", d3d_desc[11]);
     }
 
-    // 5. Clone & insert each station into the radio wheel
+    // 5. Capture vanilla station order & display names before cloning, compute wheel ranks, and clone
+    uint32_t orig_total = station_count(r);
+    uint32_t orig_wheel = wheel_count(r);
+    int32_t min_vanilla_pos = 100000;
+    int32_t max_vanilla_pos = -100000;
+    std::vector<TestWheelItem> vanilla_visible;
+    std::vector<uintptr_t> vanilla_other;
+    vanilla_visible.reserve(orig_wheel);
+
+    for (uint32_t i = 0; i < orig_total && i < 254; ++i) {
+        uintptr_t s = station_at(r, i);
+        if (!s) continue;
+        if (i < orig_wheel && station_visibility_tier(s) == 0) {
+            int32_t vp = vanilla_sort_key(s);
+            min_vanilla_pos = std::min(min_vanilla_pos, vp);
+            max_vanilla_pos = std::max(max_vanilla_pos, vp);
+            TestWheelItem item;
+            item.ptr = s;
+            item.is_custom = false;
+            if (wheel_order == WheelOrder::Alphabetical) {
+                item.name = resolve_vanilla_station_name(tab, tab_n, text_vt, station_hash(s));
+            }
+            vanilla_visible.push_back(std::move(item));
+        } else {
+            vanilla_other.push_back(s);
+        }
+    }
+    if (min_vanilla_pos > max_vanilla_pos) {
+        min_vanilla_pos = 0;
+        max_vanilla_pos = 0;
+    }
+
+    int32_t tpl_wheel_pos = vanilla_sort_key(tpl);
     int added = 0;
+    std::vector<TestWheelItem> custom_items;
+    custom_items.reserve(count);
+
     for (int i = 0; i < count; ++i) {
+        int32_t fallback_pos = tpl_wheel_pos;
+        if (wheel_order == WheelOrder::First) {
+            fallback_pos = min_vanilla_pos - count + i;
+        } else if (wheel_order == WheelOrder::Last) {
+            fallback_pos = std::min<int32_t>(89000, max_vanilla_pos + 1 + i);
+        }
+
         uintptr_t existing = 0;
         if (find_station_in_game(r, g_st[i].hash, nullptr, &existing)) {
             g_st[i].clone = existing;
             ++added;
-            continue;
+        } else {
+            uintptr_t clone = clone_station_from_template(r, tpl, g_st[i].hash, fallback_pos, i);
+            if (!clone) break;
+            g_st[i].clone = clone;
+            ++added;
+            Logger::write("engine: added station[%d] '%s' (hash 0x%08X, clone 0x%llX)",
+                          i, g_st[i].name_buf, g_st[i].hash, static_cast<unsigned long long>(clone));
         }
-        uintptr_t clone = clone_station_from_template(r, tpl, g_st[i].hash, i);
-        if (!clone) break;
-        g_st[i].clone = clone;
-        ++added;
-        Logger::write("engine: added station[%d] '%s' (hash 0x%08X, clone 0x%llX)",
-                      i, g_st[i].name_buf, g_st[i].hash, static_cast<unsigned long long>(clone));
+
+        TestWheelItem ci;
+        ci.ptr = g_st[i].clone;
+        ci.name = stations[i].display_name;
+        ci.is_custom = true;
+        ci.has_manual_order = stations[i].has_manual_order;
+        ci.manual_order = stations[i].manual_order;
+        custom_items.push_back(std::move(ci));
+    }
+
+    // Install wheel sort comparator hook when custom wheel ordering or manual order is active
+    bool any_manual_order = false;
+    for (const auto& ci : custom_items) {
+        if (ci.has_manual_order) { any_manual_order = true; break; }
+    }
+    if (added > 0 && (wheel_order != WheelOrder::Default || any_manual_order)) {
+        auto ordered = build_ordered_wheel_list(vanilla_visible, custom_items, wheel_order);
+        size_t rc = 0;
+        for (size_t i = 0; i < ordered.size() && rc < kMaxWheelRanks; ++i) {
+            g_wheel_ranks[rc++] = { ordered[i].ptr, static_cast<int32_t>((i + 1) * 10) };
+        }
+        // Keep non-visible vanilla stations ranked after visible ones if they ever unlock later
+        for (size_t i = 0; i < vanilla_other.size() && rc < kMaxWheelRanks; ++i) {
+            g_wheel_ranks[rc++] = { vanilla_other[i], 50000 + static_cast<int32_t>(i) };
+        }
+        g_wheel_rank_count.store(rc, std::memory_order_release);
+
+        std::string serr;
+        if (hook::install_replace(cursor, image + FN_STATION_SORT_CMP,
+                                  STATION_SORT_CMP_LEN, STATION_SORT_CMP_SHA256,
+                                  reinterpret_cast<uintptr_t>(&station_sort_cmp_hook),
+                                  g_patches, serr)) {
+            const char* mode_str = (wheel_order == WheelOrder::Alphabetical) ? "alphabetical"
+                                 : (wheel_order == WheelOrder::First) ? "first"
+                                 : (wheel_order == WheelOrder::Last) ? "last" : "default";
+            Logger::write("engine: installed radio wheel order hook (mode=%s, %zu ranked stations)",
+                          mode_str, rc);
+        } else {
+            Logger::write("engine: wheel order hook skipped (%s); using asset wheel_pos fallback",
+                          serr.c_str());
+        }
     }
 
     g_station_count.store(added, std::memory_order_release);
@@ -1240,6 +1487,16 @@ void test_row_scan_entry(uintptr_t rows, uint16_t count, uint32_t hash, uintptr_
 
 uintptr_t test_steer_view(uintptr_t view, uintptr_t expected_left, uintptr_t new_record) {
     return steer_view_record(view, expected_left, new_record);
+}
+
+std::vector<uintptr_t> test_order_wheel_items(const std::vector<TestWheelItem>& vanilla_in_order,
+                                              const std::vector<TestWheelItem>& custom_items,
+                                              WheelOrder mode) {
+    auto ordered = build_ordered_wheel_list(vanilla_in_order, custom_items, mode);
+    std::vector<uintptr_t> out;
+    out.reserve(ordered.size());
+    for (const auto& item : ordered) out.push_back(item.ptr);
+    return out;
 }
 
 } // namespace lr::engine

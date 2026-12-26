@@ -39,7 +39,7 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 stations/
   Synthwave FM/
     icon.png        (optional)
-    station.ini     (optional: name=, shuffle=, volume=, radio_clock=, pause_with_radio=)
+    station.ini     (optional: name=, shuffle=, volume=, radio_clock=, pause_with_radio=, order=)
     links.txt       (optional: Spotify / Apple / YouTube / Deezer / Tidal / Qobuz / Plex URLs)
     track1.mp3
     track2.flac
@@ -72,10 +72,11 @@ plex://playlist/42
 ```
 
 ### How Direct Mode works (zero-server default)
-1. **1-click setup:** `Install-Local-Radio.cmd` automatically downloads the official standalone `yt-dlp.exe` into `mods/tools/yt-dlp.exe` (or `plugins/tools/yt-dlp.exe` on VISE) during `[1] Install / Update` — or anytime later via `[4] Install / Update yt-dlp.exe`. **No `ffmpeg`, no Python, no backend server, no API keys, and no browser cookies are required.**
-2. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, and Qobuz links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
-3. **Direct Plex Media Server streaming (no `yt-dlp` needed):** Set `plex_url` (e.g. `http://192.168.1.50:32400`) and `plex_token` under `[streaming]` in `local_radio.ini`, then paste `plex://playlist/<id>`, `plex://album/<id>`, `plex://artist/<id>`, `plex://track/<id>`, direct Plex server URLs, or `app.plex.tv` links into `links.txt`. The mod pulls your original lossless `.flac` / `.mp3` / `.m4a` / `.wav` / `.opus` files and cover artwork directly from your Plex server via HTTP with zero transcoding and zero `yt-dlp` needed.
-4. **Native audio & per-track album art:** `yt-dlp.exe` caches native `.m4a` / `.mp3` / `.opus` streams into `stations/<StationName>/stream_cache/` with no `ffmpeg` transcode needed, and downloads each track's album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
+1. **1-click setup (one-folder `yt-dlp` — zero temp-unpacking lag):** `Install-Local-Radio.cmd` automatically downloads and extracts the official one-folder `yt-dlp_win.zip` into `mods/tools/yt-dlp/` (or `plugins/tools/yt-dlp/` on VISE) during `[1] Install / Update` — or anytime later via `[4] Install / Update yt-dlp`. Because it's unpacked once instead of using the single-file PyInstaller `.exe`, there is **zero `%TEMP%\_MEI` unpacking** and **zero Windows Defender scan spikes** while playing. **No `ffmpeg`, no Python, no backend server, no API keys, and no browser cookies are required.**
+2. **Batched URL resolution + native C++ WinHTTP downloads:** Instead of spawning `yt-dlp` 50 times for a 50-track playlist, `local_radio.asi` resolves signed audio stream URLs in batches (first 2 tracks immediately for fast stream-first playback, then batches of 10) and downloads the native `.m4a` / `.mp3` / `.opus` streams directly inside C++ WinHTTP at **< 0.2% CPU** (with automatic per-track fallback if a URL ever needs `yt-dlp` directly). Want **0.0% in-game sync CPU**? Run **`[5] Pre-Sync links.txt now`** in `Install-Local-Radio.cmd` before launching GTA VI!
+3. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, and Qobuz links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
+4. **Direct Plex Media Server streaming (no `yt-dlp` needed):** Set `plex_url` (e.g. `http://192.168.1.50:32400`) and `plex_token` under `[streaming]` in `local_radio.ini`, then paste `plex://playlist/<id>`, `plex://album/<id>`, `plex://artist/<id>`, `plex://track/<id>`, direct Plex server URLs, or `app.plex.tv` links into `links.txt`. The mod pulls your original lossless `.flac` / `.mp3` / `.m4a` / `.wav` / `.opus` files and cover artwork directly from your Plex server via HTTP with zero transcoding and zero `yt-dlp` needed.
+5. **Per-track album art:** Each synced track caches its album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
 
 ### Playback, offline cache & optional Sabrina Listens backend
 - **Modes (`mode` in `local_radio.ini`):**
@@ -104,6 +105,18 @@ session_id =          # optional X-Chords-Session (Sabrina backend; auto-generat
 ```
 
 Press `F9` in-game after editing `links.txt` to trigger a live resync without restarting.
+
+## Radio Wheel Ordering
+
+By default (`wheel_order = alphabetical` under `[general]` in `local_radio.ini`), your custom stations are inserted **alphabetically (A→Z)** alongside GTA VI's built-in stations on the radio wheel instead of all clustering next to VCRR:
+
+```ini
+[general]
+# alphabetical (default), first, last, or default
+wheel_order = alphabetical
+```
+
+You can also pin any individual station to an exact 1-based slot on the wheel by adding `order = 1` (or `order = 2`, etc.) to that station's `station.ini`.
 
 ## Controls
 

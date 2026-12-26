@@ -1518,6 +1518,10 @@ std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
     }
 
     if (!mod_dir.empty()) {
+        // Prefer unpacked one-folder build (zero %TEMP%\_MEI PyInstaller unpacking or Defender storms)
+        std::filesystem::path onedir_exe = mod_dir / L"tools" / L"yt-dlp" / L"yt-dlp.exe";
+        if (std::filesystem::is_regular_file(onedir_exe, ec)) return onedir_exe;
+
         std::filesystem::path tools_exe = mod_dir / L"tools" / L"yt-dlp.exe";
         if (std::filesystem::is_regular_file(tools_exe, ec)) return tools_exe;
 
@@ -1533,6 +1537,205 @@ std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
         if (std::filesystem::is_regular_file(found, ec)) return found;
     }
     return {};
+}
+
+std::unordered_map<std::string, ResolvedAudioStream>
+resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
+                                 const std::vector<std::string>& video_ids,
+                                 const std::atomic<bool>& running,
+                                 std::string* out_err) {
+    std::unordered_map<std::string, ResolvedAudioStream> result;
+    if (!running.load(std::memory_order_relaxed)) {
+        set_err(out_err, "aborted");
+        return result;
+    }
+
+    std::error_code ec;
+    if (ytdlp_exe.empty() || !std::filesystem::is_regular_file(ytdlp_exe, ec)) {
+        set_err(out_err, "yt-dlp.exe not found");
+        return result;
+    }
+
+    std::vector<std::string> clean_ids;
+    std::unordered_set<std::string> seen;
+    clean_ids.reserve(video_ids.size());
+    for (const auto& id : video_ids) {
+        if (is_valid_youtube_video_id(id) && seen.insert(id).second) {
+            clean_ids.push_back(id);
+        }
+    }
+    if (clean_ids.empty()) {
+        set_err(out_err, "no valid YouTube video IDs");
+        return result;
+    }
+
+    auto normalize_stream_ext = [](std::string raw) -> std::string {
+        raw = to_lower_ascii(trim(std::move(raw)));
+        if (raw == "mp4" || raw == "m4a") return "m4a";
+        if (raw == "mp3" || raw == "opus" || raw == "ogg" || raw == "flac" || raw == "wav" || raw == "aac") {
+            return raw;
+        }
+        return {};
+    };
+
+    auto run_batch = [&](const std::vector<std::wstring>& extra_args) -> bool {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE raw_read = nullptr;
+        HANDLE raw_write = nullptr;
+        if (!CreatePipe(&raw_read, &raw_write, &sa, 0)) {
+            set_err(out_err, "CreatePipe failed");
+            return false;
+        }
+        WinHandleGuard h_read(raw_read);
+        WinHandleGuard h_write(raw_write);
+        SetHandleInformation(h_read.h, HANDLE_FLAG_INHERIT, 0);
+
+        std::vector<std::wstring> args = {
+            L"--no-playlist",
+            L"--no-warnings",
+            L"--ignore-errors",
+            L"--skip-download",
+            L"--no-cache-dir",
+            L"--quiet",
+        };
+        args.insert(args.end(), extra_args.begin(), extra_args.end());
+        args.push_back(L"-f");
+        args.push_back(
+            L"bestaudio[protocol=https][ext=m4a]/bestaudio[protocol=https][acodec^=mp4a]/"
+            L"bestaudio[protocol=https][ext=mp3]/bestaudio[protocol=https][ext=opus]");
+        args.push_back(L"--print");
+        args.push_back(L"%(id)s\t%(ext)s\t%(protocol)s\t%(http_headers.User-Agent)s\t%(url)s");
+        for (const auto& id : clean_ids) {
+            args.push_back(L"https://music.youtube.com/watch?v=" + utf8_to_wide(id));
+        }
+
+        std::wstring cmdline = build_command_line(ytdlp_exe, args);
+
+        WinHandleGuard h_nul_in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        WinHandleGuard h_nul_err(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = h_write.h;
+        si.hStdError = (h_nul_err.h != INVALID_HANDLE_VALUE) ? h_nul_err.h : nullptr;
+        si.hStdInput = (h_nul_in.h != INVALID_HANDLE_VALUE) ? h_nul_in.h : nullptr;
+        PROCESS_INFORMATION pi{};
+
+        if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
+                            CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+            set_err(out_err, "CreateProcessW failed for yt-dlp batch (err " + std::to_string(GetLastError()) + ")");
+            return false;
+        }
+
+        h_write.reset();
+        h_nul_in.reset();
+        h_nul_err.reset();
+        WinHandleGuard h_proc(pi.hProcess);
+        WinHandleGuard h_thread(pi.hThread);
+
+        constexpr ULONGLONG kTimeoutMs = 90000;
+        constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
+        ULONGLONG start_tick = GetTickCount64();
+        std::string stdout_data;
+        char buf[8192];
+
+        auto drain_pipe = [&]() {
+            for (;;) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(h_read.h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+                DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, sizeof(buf)));
+                DWORD got = 0;
+                if (!ReadFile(h_read.h, buf, to_read, &got, nullptr) || got == 0) break;
+                if (stdout_data.size() < kMaxOutputBytes) {
+                    size_t keep = std::min<size_t>(got, kMaxOutputBytes - stdout_data.size());
+                    stdout_data.append(buf, keep);
+                }
+            }
+        };
+
+        bool aborted = false;
+        for (;;) {
+            drain_pipe();
+            DWORD wait_rc = WaitForSingleObject(h_proc.h, 50);
+            if (wait_rc == WAIT_OBJECT_0) {
+                drain_pipe();
+                break;
+            }
+            if (!running.load(std::memory_order_relaxed)) {
+                TerminateProcess(h_proc.h, 1);
+                WaitForSingleObject(h_proc.h, 3000);
+                aborted = true;
+                set_err(out_err, "aborted");
+                break;
+            }
+            if (GetTickCount64() - start_tick > kTimeoutMs) {
+                TerminateProcess(h_proc.h, 1);
+                WaitForSingleObject(h_proc.h, 3000);
+                aborted = true;
+                set_err(out_err, "yt-dlp batch URL resolution timed out");
+                break;
+            }
+        }
+        if (aborted) return false;
+
+        std::istringstream iss(stdout_data);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+
+            // Format: id \t ext \t protocol \t user_agent \t url
+            size_t t1 = line.find('\t');
+            if (t1 == std::string::npos) continue;
+            size_t t2 = line.find('\t', t1 + 1);
+            if (t2 == std::string::npos) continue;
+            size_t t3 = line.find('\t', t2 + 1);
+            if (t3 == std::string::npos) continue;
+            size_t t4 = line.find('\t', t3 + 1);
+            if (t4 == std::string::npos) continue;
+
+            std::string vid = trim(line.substr(0, t1));
+            std::string ext = normalize_stream_ext(line.substr(t1 + 1, t2 - t1 - 1));
+            std::string proto = to_lower_ascii(trim(line.substr(t2 + 1, t3 - t2 - 1)));
+            std::string ua = trim(line.substr(t3 + 1, t4 - t3 - 1));
+            std::string stream_url = trim(line.substr(t4 + 1));
+
+            if (!is_valid_youtube_video_id(vid) || ext.empty()) continue;
+            if (proto != "https" && proto != "http") continue;
+            std::string lower_url = to_lower_ascii(stream_url);
+            if (lower_url.rfind("https://", 0) != 0 && lower_url.rfind("http://", 0) != 0) continue;
+            if (lower_url.find(".m3u8") != std::string::npos ||
+                lower_url.find(".mpd") != std::string::npos ||
+                lower_url.find("/manifest/hls") != std::string::npos ||
+                lower_url.find("/manifest/dash") != std::string::npos) {
+                continue;
+            }
+            if (ua == "NA" || ua == "None") ua.clear();
+
+            ResolvedAudioStream s;
+            s.video_id = vid;
+            s.ext = std::move(ext);
+            s.user_agent = std::move(ua);
+            s.url = std::move(stream_url);
+            result[vid] = std::move(s);
+        }
+        return true;
+    };
+
+    if (!run_batch({})) return result;
+
+    // Retry once with alternate YouTube player clients only if zero direct URLs were resolved
+    if (result.empty() && running.load(std::memory_order_relaxed)) {
+        run_batch({ L"--extractor-args", L"youtube:player_client=tv,android_vr,ios" });
+    }
+    return result;
 }
 
 bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,

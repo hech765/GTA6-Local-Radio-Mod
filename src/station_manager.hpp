@@ -29,6 +29,7 @@ struct GlobalConfig {
     bool show_hud = true;
     float hud_x = 0.50f;
     float hud_y = 0.285f;
+    engine::WheelOrder wheel_order = engine::WheelOrder::Alphabetical;
     bool normalize_lufs = true;
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
@@ -74,7 +75,12 @@ public:
     // Stop all threads and save state/loudness cache.
     void stop();
 
+    // Synchronously pre-sync all stations with links.txt (used by installer before launching GTA VI).
+    // Returns number of newly downloaded tracks (>= 0), or -1 on error.
+    int presync_now();
+
     StereoRingBuffer<>* ring() { return &ring_; }
+    engine::WheelOrder wheel_order() const { return cfg_.wheel_order; }
 
 private:
     void ensure_default_files();

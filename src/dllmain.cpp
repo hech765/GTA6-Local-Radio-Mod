@@ -25,7 +25,7 @@ bool sleep_interruptible(int total_ms) {
 DWORD WINAPI boot_thread_proc(LPVOID) {
     auto dir = lr::module_dir(g_self);
     lr::Logger::init(dir / "local_radio.log");
-    lr::Logger::write("GTA6 Local Multi-Station Radio v1.1.0 starting...");
+    lr::Logger::write("GTA6 Local Multi-Station Radio v1.2.0 starting...");
 
     // Single active instance per game process
     wchar_t mname[64];
@@ -74,7 +74,7 @@ DWORD WINAPI boot_thread_proc(LPVOID) {
     }
 
     // 4. Install multi-station engine hooks & start playback threads
-    if (!lr::engine::install_all(image, stations, g_manager->ring())) {
+    if (!lr::engine::install_all(image, stations, g_manager->ring(), g_manager->wheel_order())) {
         lr::Logger::write("boot: failed to install engine hooks");
         return 1;
     }
@@ -90,6 +90,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = hModule;
         DisableThreadLibraryCalls(hModule);
+        wchar_t presync_env[8]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCAL_RADIO_PRESYNC", presync_env, 8);
+        if (n == 1 && presync_env[0] == L'1') {
+            // Loaded by Install-Local-Radio.cmd strictly for offline pre-syncing; skip game boot thread.
+            return TRUE;
+        }
         g_boot_thread = CreateThread(nullptr, 0, boot_thread_proc, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_quit.store(true, std::memory_order_seq_cst);
@@ -112,4 +118,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         }
     }
     return TRUE;
+}
+
+extern "C" __declspec(dllexport) int __cdecl local_radio_presync_w(const wchar_t* mod_dir_w) {
+    std::filesystem::path dir = (mod_dir_w && *mod_dir_w)
+        ? std::filesystem::path(mod_dir_w)
+        : lr::module_dir(g_self);
+    lr::Logger::init(dir / "local_radio_presync.log");
+    lr::Logger::write("GTA6 Local Multi-Station Radio v1.2.0 pre-sync starting...");
+    lr::StationManager mgr(dir);
+    return mgr.presync_now();
 }
