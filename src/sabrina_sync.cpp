@@ -238,7 +238,7 @@ LinkPlatform classify_stream_url(const std::string& raw_url) {
     if (!extract_http_host_and_path(url, host, path)) return LinkPlatform::Unknown;
     if (!has_non_root_path(path)) return LinkPlatform::Unknown;
 
-    if (host == "open.spotify.com" || host == "play.spotify.com" || host == "spotify.link") {
+    if (host == "open.spotify.com" || host == "play.spotify.com" || host == "spotify.link" || host == "spotify.app.link") {
         return LinkPlatform::Spotify;
     }
     if (host == "music.apple.com") {
@@ -558,6 +558,9 @@ void SabrinaSync::stop() {
 }
 
 void SabrinaSync::worker_loop() {
+    // Run background streaming sync at lowest CPU priority so it never competes with GTA VI / runner threads
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+
     uint64_t last_gen = 0;
     while (running_.load(std::memory_order_relaxed)) {
         {
@@ -830,6 +833,13 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
                           match_score);
             if (cb) {
                 cb(st.station_idx, downloaded_path);
+            }
+
+            // First 2 tracks download immediately so music starts fast; pace subsequent background
+            // yt-dlp spawns so PyInstaller unpacking + AV scans never hitch in-game frame times.
+            if (downloaded >= 2 && cfg.direct_pace_ms > 0 &&
+                (i + 1) < inspect_limit && running_flag.load(std::memory_order_relaxed)) {
+                interruptible_sleep_ms(cfg.direct_pace_ms, running_flag);
             }
         }
     }

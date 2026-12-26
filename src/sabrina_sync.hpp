@@ -47,6 +47,7 @@ struct SyncConfig {
     int batch_size = 3;
     int poll_interval_ms = 500;
     int job_timeout_ms = 180000;
+    int direct_pace_ms = 3000; // cooldown between background yt-dlp downloads after first 2 tracks
 };
 
 struct SyncStation {

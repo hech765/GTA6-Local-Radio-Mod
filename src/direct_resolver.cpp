@@ -794,7 +794,7 @@ bool resolve_spotify(const std::string& url,
     }
 
     if (out.tracks.empty()) {
-        set_err(out_err, "Spotify embed contained no playable tracks");
+        set_err(out_err, "Spotify embed contained no playable tracks (playlist may be Private, Liked Songs, or 'Made For You' — set it to Public)");
         return false;
     }
     return true;
@@ -1364,7 +1364,7 @@ bool resolve_link_direct(const std::string& url,
     if (su.host == "open.spotify.com" || su.host == "play.spotify.com") {
         return resolve_spotify(trimmed, max_tracks, ep, out, out_err);
     }
-    if (su.host == "spotify.link") {
+    if (su.host == "spotify.link" || su.host == "spotify.app.link") {
         auto resp = http::request("GET", trimmed, "", kBrowserHeaders, 12000);
         if (resp.ok()) {
             if (!resp.final_url.empty() &&
@@ -1547,71 +1547,105 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
     std::wstring out_tmpl = stem_w + L".%(ext)s";
     std::wstring target_url = L"https://music.youtube.com/watch?v=" + utf8_to_wide(video_id);
 
-    std::vector<std::wstring> args = {
-        L"--no-playlist",
-        L"--no-part",
-        L"--quiet",
-        L"--no-warnings",
-        L"-f",
-        L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
-        L"-o",
-        out_tmpl,
-        target_url
-    };
-    std::wstring cmdline = build_command_line(ytdlp_exe, args);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-
-    if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        set_err(out_err, "CreateProcessW failed for yt-dlp (err " + std::to_string(GetLastError()) + ")");
-        return false;
-    }
-
-    WinHandleGuard h_proc(pi.hProcess);
-    WinHandleGuard h_thread(pi.hThread);
-
-    constexpr ULONGLONG kTimeoutMs = 180000;
-    ULONGLONG start_tick = GetTickCount64();
-    bool terminated = false;
-    for (;;) {
-        DWORD wait_rc = WaitForSingleObject(h_proc.h, 100);
-        if (wait_rc == WAIT_OBJECT_0) break;
-        if (!running.load(std::memory_order_relaxed)) {
-            TerminateProcess(h_proc.h, 1);
-            WaitForSingleObject(h_proc.h, 3000);
-            terminated = true;
-            set_err(out_err, "aborted");
-            break;
-        }
-        if (GetTickCount64() - start_tick > kTimeoutMs) {
-            TerminateProcess(h_proc.h, 1);
-            WaitForSingleObject(h_proc.h, 3000);
-            terminated = true;
-            set_err(out_err, "yt-dlp download timed out");
-            break;
-        }
-    }
-
     static constexpr const wchar_t* kExts[] = {
         L".m4a", L".mp3", L".opus", L".ogg", L".flac", L".wav"
     };
 
-    if (terminated) {
-        for (const wchar_t* ext : kExts) {
-            std::filesystem::path p = output_stem_path;
-            p += ext;
-            std::filesystem::remove(p, ec);
+    auto run_attempt = [&](const std::vector<std::wstring>& extra_args,
+                           const std::wstring& fmt_spec,
+                           DWORD& out_exit_code,
+                           bool& out_terminated) -> bool {
+        out_exit_code = 1;
+        out_terminated = false;
+
+        std::vector<std::wstring> args = {
+            L"--no-playlist",
+            L"--no-part",
+            L"--no-cache-dir",
+            L"--concurrent-fragments",
+            L"1",
+            L"--quiet",
+            L"--no-warnings",
+        };
+        args.insert(args.end(), extra_args.begin(), extra_args.end());
+        args.push_back(L"-f");
+        args.push_back(fmt_spec);
+        args.push_back(L"-o");
+        args.push_back(out_tmpl);
+        args.push_back(target_url);
+
+        std::wstring cmdline = build_command_line(ytdlp_exe, args);
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+
+        // Run strictly at IDLE_PRIORITY_CLASS so yt-dlp PyInstaller unpacks & downloads
+        // never preempt GTA VI / runner render or audio threads.
+        if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+            set_err(out_err, "CreateProcessW failed for yt-dlp (err " + std::to_string(GetLastError()) + ")");
+            return false;
         }
+
+        WinHandleGuard h_proc(pi.hProcess);
+        WinHandleGuard h_thread(pi.hThread);
+
+        constexpr ULONGLONG kTimeoutMs = 180000;
+        ULONGLONG start_tick = GetTickCount64();
+        for (;;) {
+            DWORD wait_rc = WaitForSingleObject(h_proc.h, 100);
+            if (wait_rc == WAIT_OBJECT_0) break;
+            if (!running.load(std::memory_order_relaxed)) {
+                TerminateProcess(h_proc.h, 1);
+                WaitForSingleObject(h_proc.h, 3000);
+                out_terminated = true;
+                set_err(out_err, "aborted");
+                break;
+            }
+            if (GetTickCount64() - start_tick > kTimeoutMs) {
+                TerminateProcess(h_proc.h, 1);
+                WaitForSingleObject(h_proc.h, 3000);
+                out_terminated = true;
+                set_err(out_err, "yt-dlp download timed out");
+                break;
+            }
+        }
+
+        if (out_terminated) {
+            for (const wchar_t* ext : kExts) {
+                std::filesystem::path p = output_stem_path;
+                p += ext;
+                std::filesystem::remove(p, ec);
+            }
+            return false;
+        }
+
+        GetExitCodeProcess(h_proc.h, &out_exit_code);
+        return true;
+    };
+
+    DWORD exit_code = 1;
+    bool terminated = false;
+    if (!run_attempt({}, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
+                     exit_code, terminated)) {
         return false;
     }
 
-    DWORD exit_code = 1;
-    GetExitCodeProcess(h_proc.h, &exit_code);
+    // Retry once with alternate YouTube player clients on non-zero exit (handles client/age-gate hiccups)
+    if (exit_code != 0 && running.load(std::memory_order_relaxed)) {
+        std::vector<std::wstring> retry_args = {
+            L"--extractor-args",
+            L"youtube:player_client=tv,android_vr,ios"
+        };
+        if (!run_attempt(retry_args, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
+                         exit_code, terminated)) {
+            return false;
+        }
+    }
+
     if (exit_code != 0) {
         set_err(out_err, "yt-dlp exited with code " + std::to_string(exit_code));
         return false;
@@ -1697,7 +1731,7 @@ bool resolve_yt_playlist_ytdlp(const std::filesystem::path& ytdlp_exe,
     PROCESS_INFORMATION pi{};
 
     if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                        CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
         set_err(out_err, "CreateProcessW failed for yt-dlp playlist (err " + std::to_string(GetLastError()) + ")");
         return false;
     }
