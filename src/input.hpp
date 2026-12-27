@@ -36,6 +36,9 @@ public:
     // True if the most recent input activity came from an Xbox/XInput controller.
     bool using_gamepad() const { return using_gamepad_; }
 
+    // True only while a volume up/down key or gamepad button is physically held down.
+    bool is_holding_volume() const { return holding_volume_; }
+
 private:
     ControlKeys keys_;
     bool prev_next_ = false;
@@ -53,6 +56,7 @@ private:
     ULONGLONG pad_vdown_next_ms_ = 0;
 
     bool using_gamepad_ = false;
+    bool holding_volume_ = false;
     WORD last_pad_buttons_ = 0;
 };
 

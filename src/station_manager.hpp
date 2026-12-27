@@ -96,7 +96,7 @@ private:
     void decoder_loop();
 
     void switch_to_station(int idx);
-    void handle_control_action(ControlAction act, bool& out_bump_toast);
+    void handle_control_action(ControlAction act, int tuned_idx, bool& out_bump_toast);
     void publish_now_playing(int idx);
     void on_track_ready(int station_idx, const std::filesystem::path& path);
 

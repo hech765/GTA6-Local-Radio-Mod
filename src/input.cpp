@@ -29,25 +29,38 @@ bool game_window_focused() {
     return pid == GetCurrentProcessId();
 }
 
+void sample_key(int vk, bool& held, bool& tapped) {
+    if (vk <= 0) {
+        held = false;
+        tapped = false;
+        return;
+    }
+    SHORT s = GetAsyncKeyState(vk);
+    held = (s & 0x8000) != 0;
+    tapped = (s & 0x0001) != 0;
+}
+
 bool rising_edge(int vk, bool& prev) {
-    if (vk <= 0) { prev = false; return false; }
-    bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    bool fired = down && !prev;
-    prev = down;
+    bool held = false, tapped = false;
+    sample_key(vk, held, tapped);
+    bool fired = !prev && (held || tapped);
+    prev = held;
     return fired;
 }
 
-bool repeat_key(bool down, ULONGLONG now_ms, ULONGLONG& next_ms) {
-    if (!down) {
+bool repeat_key(bool held, bool tapped, ULONGLONG now_ms, ULONGLONG& next_ms) {
+    if (!held) {
+        // Catch quick taps that started and finished during Sleep() without double-firing on release
+        bool quick_tap = (next_ms == 0) && tapped;
         next_ms = 0;
-        return false;
+        return quick_tap;
     }
     if (next_ms == 0) {
-        next_ms = now_ms + 300; // initial hold delay
+        next_ms = now_ms + 160; // snappy initial hold delay
         return true;
     }
     if (now_ms >= next_ms) {
-        next_ms = now_ms + 90;  // smooth repeat rate
+        next_ms = now_ms + 45;  // smooth ~22 steps/sec repeat rate
         return true;
     }
     return false;
@@ -59,23 +72,49 @@ InputPoller::InputPoller(const ControlKeys& keys) : keys_(keys) {}
 
 ControlAction InputPoller::poll() {
     if (!game_window_focused()) {
+        // Drain GetAsyncKeyState 0x0001 latch bits while unfocused so alt-tabbed typing never fires on return
+        for (int vk : { keys_.next_vk, keys_.prev_vk, keys_.pause_vk, keys_.rescan_vk,
+                        keys_.vol_up_vk, keys_.vol_down_vk,
+                        keys_.vol_up_vk == VK_OEM_PLUS ? VK_ADD : 0,
+                        keys_.vol_down_vk == VK_OEM_MINUS ? VK_SUBTRACT : 0 }) {
+            if (vk > 0) (void)GetAsyncKeyState(vk);
+        }
         prev_next_ = prev_prev_ = prev_pause_ = prev_rescan_ = false;
         prev_pad_next_ = prev_pad_prev_ = prev_pad_pause_ = false;
         vup_next_ms_ = vdown_next_ms_ = pad_vup_next_ms_ = pad_vdown_next_ms_ = 0;
+        holding_volume_ = false;
         return ControlAction::None;
     }
 
     const ULONGLONG now = GetTickCount64();
+
+    // Sample volume keys first so holding_volume_ is always fresh even if another key fires
+    bool kb_vup_held = false, kb_vup_tap = false;
+    bool kb_vdown_held = false, kb_vdown_tap = false;
+    sample_key(keys_.vol_up_vk, kb_vup_held, kb_vup_tap);
+    sample_key(keys_.vol_down_vk, kb_vdown_held, kb_vdown_tap);
+    if (keys_.vol_up_vk == VK_OEM_PLUS) {
+        bool nh = false, nt = false;
+        sample_key(VK_ADD, nh, nt);
+        kb_vup_held = kb_vup_held || nh;
+        kb_vup_tap = kb_vup_tap || nt;
+    }
+    if (keys_.vol_down_vk == VK_OEM_MINUS) {
+        bool nh = false, nt = false;
+        sample_key(VK_SUBTRACT, nh, nt);
+        kb_vdown_held = kb_vdown_held || nh;
+        kb_vdown_tap = kb_vdown_tap || nt;
+    }
+
+    holding_volume_ = kb_vup_held || kb_vdown_held;
 
     if (rising_edge(keys_.next_vk, prev_next_))   { using_gamepad_ = false; return ControlAction::NextTrack; }
     if (rising_edge(keys_.prev_vk, prev_prev_))   { using_gamepad_ = false; return ControlAction::PrevTrack; }
     if (rising_edge(keys_.pause_vk, prev_pause_)) { using_gamepad_ = false; return ControlAction::PlayPause; }
     if (rising_edge(keys_.rescan_vk, prev_rescan_)) { using_gamepad_ = false; return ControlAction::Rescan; }
 
-    bool kb_vup = keys_.vol_up_vk > 0 && (GetAsyncKeyState(keys_.vol_up_vk) & 0x8000) != 0;
-    bool kb_vdown = keys_.vol_down_vk > 0 && (GetAsyncKeyState(keys_.vol_down_vk) & 0x8000) != 0;
-    if (repeat_key(kb_vup, now, vup_next_ms_))     { using_gamepad_ = false; return ControlAction::VolUp; }
-    if (repeat_key(kb_vdown, now, vdown_next_ms_)) { using_gamepad_ = false; return ControlAction::VolDown; }
+    if (repeat_key(kb_vup_held, kb_vup_tap, now, vup_next_ms_))     { using_gamepad_ = false; return ControlAction::VolUp; }
+    if (repeat_key(kb_vdown_held, kb_vdown_tap, now, vdown_next_ms_)) { using_gamepad_ = false; return ControlAction::VolDown; }
 
     if (keys_.controller_wheel_skip) {
         if (auto xi = get_xinput_fn()) {
@@ -101,6 +140,7 @@ ControlAction InputPoller::poll() {
                 using_gamepad_ = true;
             }
             last_pad_buttons_ = merged;
+            holding_volume_ = holding_volume_ || any_vup || any_vdown;
 
             bool fired_next = any_next && !prev_pad_next_;
             bool fired_prev = any_prev && !prev_pad_prev_;
@@ -112,8 +152,8 @@ ControlAction InputPoller::poll() {
             if (fired_next)  return ControlAction::NextTrack;
             if (fired_prev)  return ControlAction::PrevTrack;
             if (fired_pause) return ControlAction::PlayPause;
-            if (repeat_key(any_vup, now, pad_vup_next_ms_))     return ControlAction::VolUp;
-            if (repeat_key(any_vdown, now, pad_vdown_next_ms_)) return ControlAction::VolDown;
+            if (repeat_key(any_vup, false, now, pad_vup_next_ms_))     return ControlAction::VolUp;
+            if (repeat_key(any_vdown, false, now, pad_vdown_next_ms_)) return ControlAction::VolDown;
         }
     }
     return ControlAction::None;

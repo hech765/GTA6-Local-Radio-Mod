@@ -731,7 +731,7 @@ void StationManager::switch_to_station(int idx) {
     cv_.notify_all();
 }
 
-void StationManager::handle_control_action(ControlAction act, bool& out_bump_toast) {
+void StationManager::handle_control_action(ControlAction act, int tuned_idx, bool& out_bump_toast) {
     out_bump_toast = false;
     if (act == ControlAction::None) return;
 
@@ -768,6 +768,22 @@ void StationManager::handle_control_action(ControlAction act, bool& out_bump_toa
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+
+    // Volume works both while actively playing AND while hovering any custom station on the wheel
+    if (act == ControlAction::VolUp || act == ControlAction::VolDown) {
+        int vol_idx = (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size()))
+            ? active_idx_
+            : ((tuned_idx >= 0 && tuned_idx < static_cast<int>(stations_.size())) ? tuned_idx : -1);
+        if (vol_idx < 0) return;
+        auto& vst = stations_[vol_idx];
+        float delta = (act == ControlAction::VolUp) ? 0.05f : -0.05f;
+        vst.volume = std::clamp(std::round((vst.volume + delta) * 20.0f) / 20.0f, 0.0f, 2.0f);
+        if (vol_idx == active_idx_) {
+            engine::set_active_audio_station(active_idx_, cfg_.master_volume * vst.volume);
+        }
+        out_bump_toast = true;
+        return;
+    }
 
     if (active_idx_ < 0 || active_idx_ >= static_cast<int>(stations_.size())) return;
     auto& st = stations_[active_idx_];
@@ -808,18 +824,6 @@ void StationManager::handle_control_action(ControlAction act, bool& out_bump_toa
             cv_.notify_all();
             break;
 
-        case ControlAction::VolUp:
-            st.volume = std::clamp(std::round((st.volume + 0.05f) * 20.0f) / 20.0f, 0.0f, 2.0f);
-            engine::set_active_audio_station(active_idx_, cfg_.master_volume * st.volume);
-            out_bump_toast = true;
-            break;
-
-        case ControlAction::VolDown:
-            st.volume = std::clamp(std::round((st.volume - 0.05f) * 20.0f) / 20.0f, 0.0f, 2.0f);
-            engine::set_active_audio_station(active_idx_, cfg_.master_volume * st.volume);
-            out_bump_toast = true;
-            break;
-
         default:
             break;
     }
@@ -841,14 +845,17 @@ void StationManager::control_loop() {
     hsnap.key_pause    = vk_to_label(cfg_.keys.pause_vk);
 
     while (running_.load(std::memory_order_relaxed)) {
-        // Publish custom station icons and apply pending album-cover swaps (~12.5 Hz)
-        if ((icon_ticks++ % 2) == 0) {
+        // Publish custom station icons and apply pending album-cover swaps (~12.5 Hz).
+        // Skip during an active volume-key hold so the slider animates at full 60 Hz with zero jitter.
+        if (!input.is_holding_volume() && (icon_ticks++ % 2) == 0) {
             engine::keep_icons(game_image_);
         }
 
         // Detect pause menu / map state and active custom station
         bool pause_open = engine::is_pause_menu_open(game_image_);
         int detected = engine::detect_active_station(game_image_);
+        bool wheel_open = !pause_open && engine::is_radio_wheel_open(game_image_);
+        int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (pause_open) {
@@ -866,7 +873,7 @@ void StationManager::control_loop() {
         bool bump_toast = false;
         ControlAction act = input.poll();
         if (act != ControlAction::None) {
-            handle_control_action(act, bump_toast);
+            handle_control_action(act, tuned_idx, bump_toast);
             if (bump_toast) ++toast_seq;
         }
 
@@ -882,8 +889,6 @@ void StationManager::control_loop() {
                 hsnap.elapsed_sec = 0.0;
                 hsnap.duration_sec = 0.0;
             } else {
-                bool wheel_open = engine::is_radio_wheel_open(game_image_);
-                int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
                 int hud_idx = (tuned_idx >= 0) ? tuned_idx : detected;
 
                 if (hud_idx >= 0) {
@@ -938,7 +943,8 @@ void StationManager::control_loop() {
             hud_.update(hsnap);
         }
 
-        Sleep(40); // 25 Hz: ~0.01% CPU
+        // 0% extra CPU during normal gameplay (~28 Hz); boost to ~60 Hz strictly while holding volume keys
+        Sleep(input.is_holding_volume() ? 15 : 35);
     }
 }
 
