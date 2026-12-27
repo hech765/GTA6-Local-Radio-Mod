@@ -1400,7 +1400,8 @@ int detect_tuned_station(uintptr_t image) {
 
 namespace {
 
-bool hud_component_shown(uintptr_t image, uint32_t component_hash) {
+bool hud_component_shown(uintptr_t image, uint32_t component_hash, uint32_t* out_page_hash = nullptr) {
+    if (out_page_hash) *out_page_hash = 0;
     if (!image || !mem_readable(image + G_HUD_MANAGER, 8)) return false;
     uintptr_t mgr = rq(image + G_HUD_MANAGER);
     if (!mgr || !mem_readable(mgr, 0x30)) return false;
@@ -1426,10 +1427,33 @@ bool hud_component_shown(uintptr_t image, uint32_t component_hash) {
         uint32_t flags = rd(obj + 0x34);
         uint16_t suppressed = rw(obj + 0x38);
         uint8_t state = rb(obj + 0x3A);
+
+        // Read active quick-select sub-page hash (mirrors 0x142307AF0 / 0x14131C350 read-only):
+        // state_obj = obj + 0x18; stack = [state_obj + 0x08]; fallback = [state_obj + 0x18]
+        uint32_t page_hash = rd(obj + 0x30);
+        if (out_page_hash) {
+            uintptr_t stack = rq(obj + 0x20);
+            if (stack && mem_readable(stack, 0x10)) {
+                uint32_t scnt = rd(stack + 0x04);
+                if (scnt > 0 && scnt < 256) {
+                    uintptr_t arr = rq(stack + 0x08);
+                    uintptr_t slot_addr = arr + static_cast<size_t>(scnt - 1) * 8ULL;
+                    if (arr && mem_readable(slot_addr, 8)) {
+                        uintptr_t top = rq(slot_addr);
+                        if (top && mem_readable(top + 0x08, 4)) {
+                            page_hash = rd(top + 0x08);
+                        }
+                    }
+                }
+            }
+        }
+
         // Re-verify table didn't reallocate mid-read
         if (rq(mgr + 0x20) != entries || rw(mgr + 0x28) != count) return false;
         bool hidden = (flags & 3u) == 1u;
-        return state == 2 && suppressed == 0 && !hidden;
+        bool shown = (state == 2 && suppressed == 0 && !hidden);
+        if (shown && out_page_hash) *out_page_hash = page_hash;
+        return shown;
     }
     return false;
 }
@@ -1441,13 +1465,13 @@ bool is_pause_menu_open(uintptr_t image) {
 }
 
 bool is_radio_wheel_open(uintptr_t image) {
-    if (!hud_component_shown(image, HUD_QUICK_SELECT)) return false;
+    uint32_t qs_page = 0;
+    if (!hud_component_shown(image, HUD_QUICK_SELECT, &qs_page)) return false;
     if (hud_component_shown(image, HUD_PAUSE_MENU)) return false;
-    uintptr_t r = radio_object(image);
-    if (!r) return false;
-    // Quick-select HUD is the radio wheel when in a vehicle (or when tuned to a custom station)
-    if (rq(r + O_PLAYER_VEH) != 0) return true;
-    return detect_tuned_station(image) >= 0;
+
+    // Only treat Quick-Select as the Radio Wheel when the active sub-page is GTA VI's
+    // audio/radio menu (never when the Weapon Selection Wheel is open while driving).
+    return (qs_page == HUD_QS_AUDIO_MENU || qs_page == HUD_QS_AUDIO_MENU_ALT);
 }
 
 void teardown_all() {

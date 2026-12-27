@@ -102,7 +102,9 @@ constexpr uintptr_t ICON_LOADED_SITES[3]  = { 0x013B88DC, 0x022CAD08, 0x015BE7A6
 // HUD Component Manager (read-only wheel & pause visibility checks)
 constexpr uintptr_t G_HUD_MANAGER         = 0x0999ABD8;
 constexpr uintptr_t FN_HUD_STATE_METHOD   = 0x04DF8430;
-constexpr uint32_t  HUD_QUICK_SELECT      = 0x2C790E9Cu; // Radio wheel (in vehicle) / weapon wheel (on foot)
+constexpr uint32_t  HUD_QUICK_SELECT      = 0x2C790E9Cu; // Shared quick-select wheel (weapons / vehicle / radio)
+constexpr uint32_t  HUD_QS_AUDIO_MENU     = 0x9A00EF05u; // joaat("inventory_audio_menu")
+constexpr uint32_t  HUD_QS_AUDIO_MENU_ALT = 0x392E6CCBu; // companion audio/radio quick-select page (0x141176480)
 constexpr uint32_t  HUD_PAUSE_MENU        = 0x01C46AD2u;
 
 // Expected function prologues for build verification
