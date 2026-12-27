@@ -800,14 +800,24 @@ bool resolve_spotify(const std::string& url,
     return true;
 }
 
+std::atomic<bool> g_odesli_auth_blocked{false};
+
 bool query_odesli(const std::string& url,
                   const DirectEndpoints& ep,
                   json::Value& out_root,
                   std::string* out_err) {
+    const bool is_default_odesli = (ep.odesli_api.find("api.song.link") != std::string::npos);
+    if (is_default_odesli && g_odesli_auth_blocked.load(std::memory_order_relaxed)) {
+        set_err(out_err, "Odesli requires API key (HTTP 401)");
+        return false;
+    }
     std::string sep = (ep.odesli_api.find('?') == std::string::npos) ? "?" : "&";
     std::string req_url = ep.odesli_api + sep + "url=" + url_encode(url);
     auto resp = http::request("GET", req_url, "", kBrowserHeaders, 12000);
     if (!resp.ok()) {
+        if (is_default_odesli && (resp.status_code == 401 || resp.status_code == 403)) {
+            g_odesli_auth_blocked.store(true, std::memory_order_relaxed);
+        }
         set_err(out_err, "Odesli request failed: " +
                 (resp.error.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error));
         return false;
@@ -895,12 +905,174 @@ bool resolve_odesli_service(const std::string& url,
     return true;
 }
 
+bool is_tidal_id(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    for (unsigned char c : s) {
+        if (!(std::isalnum(c) || c == '-')) return false;
+    }
+    return true;
+}
+
+bool parse_tidal_target(const std::string& url, std::string& out_plural_kind, std::string& out_id) {
+    SplitUrl su;
+    if (!split_http_url(url, su)) return false;
+    auto segs = split_path_segments(su.path);
+    for (size_t i = 0; i + 1 < segs.size(); ++i) {
+        std::string seg = to_lower_ascii(segs[i]);
+        if ((seg == "track" || seg == "tracks") && is_tidal_id(segs[i + 1])) {
+            out_plural_kind = "tracks";
+            out_id = segs[i + 1];
+            return true;
+        }
+        if ((seg == "album" || seg == "albums") && is_tidal_id(segs[i + 1])) {
+            out_plural_kind = "albums";
+            out_id = segs[i + 1];
+            return true;
+        }
+        if ((seg == "playlist" || seg == "playlists") && is_tidal_id(segs[i + 1])) {
+            out_plural_kind = "playlists";
+            out_id = segs[i + 1];
+            return true;
+        }
+    }
+    return false;
+}
+
+// Extract the balanced JSON object following `marker` (e.g. `window.tidalMediaSessionMetadata=`)
+std::string extract_js_json_object(const std::string& html, const std::string& marker) {
+    size_t pos = html.find(marker);
+    if (pos == std::string::npos) return {};
+    size_t brace = html.find('{', pos + marker.size());
+    if (brace == std::string::npos) return {};
+
+    int depth = 0;
+    bool in_str = false;
+    bool escaped = false;
+    for (size_t i = brace; i < html.size(); ++i) {
+        char c = html[i];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                return html.substr(brace, i - brace + 1);
+            }
+        }
+    }
+    return {};
+}
+
+std::string pick_tidal_artwork(const json::Value* art_arr) {
+    if (!art_arr || !art_arr->is_array()) return {};
+    std::string best_url;
+    int best_w = -1;
+    for (const auto& item : art_arr->arr) {
+        if (!item.is_object()) continue;
+        std::string src = item.get_str("src");
+        if (src.empty()) continue;
+        std::string sz = item.get_str("sizes");
+        int w = std::atoi(sz.c_str());
+        // Prefer 640x640..1080x1080 (high quality without downloading huge files)
+        if (best_url.empty() ||
+            (w <= 1080 && (best_w > 1080 || w > best_w))) {
+            best_url = std::move(src);
+            best_w = w;
+        }
+    }
+    return best_url;
+}
+
+bool resolve_tidal_embed(const std::string& url,
+                         int max_tracks,
+                         const DirectEndpoints& ep,
+                         ResolvedResource& out,
+                         std::string* out_err) {
+    std::string plural_kind, id;
+    if (!parse_tidal_target(url, plural_kind, id)) {
+        set_err(out_err, "unsupported Tidal URL path (expected track, album, or playlist)");
+        return false;
+    }
+
+    std::string embed_url = strip_trailing_slash(ep.tidal_embed_base) + "/" + plural_kind + "/" + id;
+    auto resp = http::request("GET", embed_url, "", kBrowserHeaders, 15000);
+    if (!resp.ok()) {
+        set_err(out_err, "Tidal embed fetch failed: " +
+                (resp.error.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error));
+        return false;
+    }
+
+    std::string meta_json = extract_js_json_object(resp.body, "tidalMediaSessionMetadata");
+    if (meta_json.empty()) {
+        set_err(out_err, "Tidal embed page missing tidalMediaSessionMetadata (playlist may be private)");
+        return false;
+    }
+
+    json::Value root;
+    if (!json::parse(meta_json, root) || !root.is_object()) {
+        set_err(out_err, "failed to parse Tidal embed metadata JSON");
+        return false;
+    }
+
+    for (const auto& [tid, item] : root.obj) {
+        if (static_cast<int>(out.tracks.size()) >= max_tracks) break;
+        if (!item.is_object()) continue;
+        ResolvedTrack t;
+        t.id = tid;
+        t.title = clean_display_text(item.get_str("title"));
+        if (t.title.empty()) continue;
+        t.artist = clean_display_text(item.get_str("artist"));
+        t.album = clean_display_text(item.get_str("album"));
+        t.cover_url = pick_tidal_artwork(item.get("artwork"));
+        t.source_url = "https://tidal.com/browse/track/" + tid;
+        t.provider = "tidal";
+        out.tracks.push_back(std::move(t));
+    }
+
+    if (out.tracks.empty()) {
+        set_err(out_err, "Tidal embed contained no playable tracks (make sure playlist is Public)");
+        return false;
+    }
+
+    if (plural_kind == "albums" && !out.tracks[0].album.empty()) {
+        out.title = out.tracks[0].album;
+    } else if (plural_kind == "tracks") {
+        out.title = out.tracks[0].title;
+    } else {
+        out.title = "Tidal Playlist";
+    }
+    out.cover_url = out.tracks[0].cover_url;
+    return true;
+}
+
 bool resolve_tidal(const std::string& url,
                    int max_tracks,
                    const DirectEndpoints& ep,
                    ResolvedResource& out,
                    std::string* out_err) {
-    return resolve_odesli_service(url, "tidal", max_tracks, ep, out, out_err);
+    // Prefer Tidal's public embed player (supports playlists, albums, AND tracks with zero API keys!)
+    std::string embed_err;
+    if (resolve_tidal_embed(url, max_tracks, ep, out, &embed_err)) {
+        return true;
+    }
+    // Fallback to Odesli for single tracks/albums if embed failed
+    std::string odesli_err;
+    if (resolve_odesli_service(url, "tidal", max_tracks, ep, out, &odesli_err)) {
+        return true;
+    }
+    set_err(out_err, !embed_err.empty() ? embed_err : odesli_err);
+    return false;
 }
 
 bool resolve_qobuz(const std::string& url,
@@ -1400,7 +1572,8 @@ bool resolve_link_direct(const std::string& url,
         set_err(out_err, "could not expand Spotify short link");
         return false;
     }
-    if (su.host == "tidal.com" || su.host == "www.tidal.com" || su.host == "listen.tidal.com") {
+    if (su.host == "tidal.com" || su.host == "www.tidal.com" ||
+        su.host == "listen.tidal.com" || su.host == "embed.tidal.com") {
         return resolve_tidal(trimmed, max_tracks, ep, out, out_err);
     }
     if (su.host == "open.qobuz.com" || su.host == "play.qobuz.com" ||

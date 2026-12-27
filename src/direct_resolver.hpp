@@ -18,6 +18,7 @@ struct DirectEndpoints {
     std::string yt_oembed = "https://www.youtube.com/oembed";
     std::string spotify_embed_base = "https://open.spotify.com/embed";
     std::string apple_music_web_base = "https://music.apple.com";
+    std::string tidal_embed_base = "https://embed.tidal.com";
 };
 
 struct ResolvedResource {

@@ -1321,6 +1321,7 @@ public:
         ep.yt_oembed = b + "/yt/oembed";
         ep.spotify_embed_base = b + "/spotify-embed";
         ep.apple_music_web_base = b;
+        ep.tidal_embed_base = b + "/tidal-embed";
         return ep;
     }
 
@@ -1531,6 +1532,18 @@ private:
                    "\"duration\":231000,\"cover_url\":" + lr::json::escape_string(b + "/art/track.png") + "}"
                 "]}}}}}}</script></body></html>";
             send_response(c, 200, "OK", "text/html; charset=utf-8", html);
+        } else if (method == "GET" && path == "/tidal-embed/playlists/36ea71a8-445e-41a4-82ab-6628c581535d") {
+            std::string html = "<!doctype html><html><body><script>"
+                "window.tidalCountryCode='US';"
+                "window.tidalMediaSessionMetadata={"
+                "\"440421394\":{\"album\":\"Midnight Sun\",\"artist\":\"Zara Larsson\","
+                "\"artwork\":[{\"sizes\":\"640x640\",\"src\":" + lr::json::escape_string(b + "/art/track.png") + "}],"
+                "\"title\":\"Midnight Sun\"},"
+                "\"440421395\":{\"album\":\"Souvlaki\",\"artist\":\"Slowdive\","
+                "\"artwork\":[{\"sizes\":\"640x640\",\"src\":" + lr::json::escape_string(b + "/art/track.png") + "}],"
+                "\"title\":\"Alison\"}"
+                "};</script></body></html>";
+            send_response(c, 200, "OK", "text/html; charset=utf-8", html);
         } else if (method == "GET" && path.rfind("/odesli/links?", 0) == 0) {
             if (path.find("4cOdK2wGLETKBW3PvgPWqT") != std::string::npos) {
                 std::string resp = R"JSON({
@@ -1723,8 +1736,14 @@ void test_direct_resolver_mock_http() {
         assert(pl_res.tracks[1].id == "spNeedYtmSrch02");
     }
 
-    // 6. Tidal & Qobuz via Odesli -> Deezer metadata delegation + direct YouTube Music ID
+    // 6. Tidal (embed playlist + Odesli track fallback) & Qobuz via Odesli
     {
+        lr::ResolvedResource tidal_pl;
+        assert(lr::resolve_link_direct("https://tidal.com/browse/playlist/36ea71a8-445e-41a4-82ab-6628c581535d", 50, tidal_pl, nullptr, ep));
+        assert(tidal_pl.tracks.size() == 2);
+        assert(tidal_pl.tracks[0].provider == "tidal");
+        assert(tidal_pl.tracks[0].cover_url == server.base_url() + "/art/track.png");
+
         lr::ResolvedResource tidal_res;
         assert(lr::resolve_link_direct("https://tidal.com/browse/track/12345678", 50, tidal_res, nullptr, ep));
         assert(tidal_res.tracks.size() == 1);

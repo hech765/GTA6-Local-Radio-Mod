@@ -284,7 +284,8 @@ LinkPlatform classify_stream_url(const std::string& raw_url) {
     if (host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" || host == "youtu.be") {
         return LinkPlatform::YouTube;
     }
-    if (host == "tidal.com" || host == "www.tidal.com" || host == "listen.tidal.com") {
+    if (host == "tidal.com" || host == "www.tidal.com" ||
+        host == "listen.tidal.com" || host == "embed.tidal.com") {
         return LinkPlatform::Tidal;
     }
     if (host == "deezer.com" || host == "www.deezer.com" ||
