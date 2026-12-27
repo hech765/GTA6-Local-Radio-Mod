@@ -1,4 +1,5 @@
 #include "sabrina_sync.hpp"
+#include "audio_decoder.hpp"
 #include "http_client.hpp"
 #include "json_min.hpp"
 
@@ -1007,6 +1008,9 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
                     std::string dl_headers = "User-Agent: " + ua + "\r\n";
 
                     if (http::download_to_file(sit->second.url, dest_path, dl_headers, running_flag, 120000, &dl_err)) {
+                        // Losslessly defragment DASH fMP4 (ftypdash) so Windows Media Foundation
+                        // can decode & seek it natively without re-spawning yt-dlp.
+                        defragment_mp4_if_needed(dest_path);
                         downloaded_path = std::move(dest_path);
                         via_winhttp = true;
                     } else {

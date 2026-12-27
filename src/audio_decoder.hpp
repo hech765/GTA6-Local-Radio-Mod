@@ -67,4 +67,10 @@ private:
 // Check whether a file extension is a supported local audio format.
 bool is_supported_audio_ext(const std::filesystem::path& path);
 
+// If `path` is a DASH fragmented MP4/M4A (`ftypdash` / `moof`+`mdat` with empty `stsz`,
+// which Windows Media Foundation returns 0 frames for), losslessly remux it in-place into
+// a standard seekable `.m4a` (`ftypM4A ` + populated `stts`/`stsc`/`stsz`/`stco` + `mdat`).
+// Returns true if the file was defragmented on disk, false if untouched or not fragmented.
+bool defragment_mp4_if_needed(const std::filesystem::path& path);
+
 } // namespace lr

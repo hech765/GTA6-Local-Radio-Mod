@@ -954,6 +954,7 @@ void StationManager::decoder_loop() {
     int open_station = -1;
     size_t open_track = SIZE_MAX;
     float track_gain = 1.0f;
+    size_t frames_decoded_this_track = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
         int cur_station = -1;
@@ -1004,6 +1005,7 @@ void StationManager::decoder_loop() {
             local_gen = cur_gen;
             open_station = cur_station;
             open_track = cur_track;
+            frames_decoded_this_track = 0;
 
             if (!dec.open(track_path)) {
                 Logger::write("decoder: failed to open '%s', skipping", wide_to_utf8(track_path.wstring()).c_str());
@@ -1098,6 +1100,11 @@ void StationManager::decoder_loop() {
 
         size_t got = dec.read_frames(chunk.data(), 1024);
         if (got == 0) {
+            if (frames_decoded_this_track == 0) {
+                Logger::write("decoder: '%s' produced 0 audio frames, skipping",
+                              wide_to_utf8(track_path.filename().wstring()).c_str());
+                Sleep(120);
+            }
             // Track finished -> advance to next track seamlessly
             dec.close();
             open_track = SIZE_MAX;
@@ -1112,6 +1119,7 @@ void StationManager::decoder_loop() {
             }
             continue;
         }
+        frames_decoded_this_track += got;
 
         limiter.process(chunk.data(), got, track_gain);
 

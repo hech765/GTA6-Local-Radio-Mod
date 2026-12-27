@@ -2325,6 +2325,90 @@ void test_wheel_ordering() {
     std::printf("[PASS] Radio wheel ordering (alphabetical, first, last, per-station manual order)\n");
 }
 
+void test_defragment_fmp4() {
+    auto be32 = [](uint32_t v) -> std::vector<uint8_t> {
+        return { uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v) };
+    };
+    auto box = [&](const char cc[4], const std::vector<uint8_t>& body) -> std::vector<uint8_t> {
+        auto out = be32(static_cast<uint32_t>(8 + body.size()));
+        out.insert(out.end(), cc, cc + 4);
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+    auto cat = [](std::initializer_list<std::vector<uint8_t>> parts) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out;
+        for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+        return out;
+    };
+
+    // Minimal valid fragmented DASH M4A (`ftypdash` + `moov` with empty `stsz` + `moof`/`mdat` with 2 samples)
+    std::vector<uint8_t> ftyp_p = { 'd','a','s','h', 0,0,0,0, 'i','s','o','6', 'm','p','4','1' };
+    auto ftyp = box("ftyp", ftyp_p);
+
+    std::vector<uint8_t> mvhd_p(100, 0);
+    mvhd_p[12] = 0; mvhd_p[13] = 0; mvhd_p[14] = 0x03; mvhd_p[15] = 0xE8; // timescale=1000, dur=0
+    auto mvhd = box("mvhd", mvhd_p);
+
+    std::vector<uint8_t> trex_p(24, 0);
+    trex_p[14] = 0x04; trex_p[15] = 0x00; // default_sample_duration = 1024
+    auto mvex = box("mvex", box("trex", trex_p));
+
+    std::vector<uint8_t> tkhd_p(84, 0);
+    auto tkhd = box("tkhd", tkhd_p);
+
+    std::vector<uint8_t> mdhd_p(24, 0);
+    mdhd_p[14] = 0xAC; mdhd_p[15] = 0x44; // timescale = 44100, dur = 0
+    auto mdhd = box("mdhd", mdhd_p);
+
+    auto hdlr = box("hdlr", std::vector<uint8_t>(24, 0));
+    auto smhd = box("smhd", std::vector<uint8_t>(8, 0));
+    auto dinf = box("dinf", std::vector<uint8_t>(28, 0));
+    auto stsd = box("stsd", std::vector<uint8_t>(16, 0));
+    auto stsz_empty = box("stsz", std::vector<uint8_t>(12, 0)); // sample_count = 0
+    auto stbl = box("stbl", cat({ stsd, stsz_empty }));
+    auto minf = box("minf", cat({ smhd, dinf, stbl }));
+    auto mdia = box("mdia", cat({ mdhd, hdlr, minf }));
+    auto trak = box("trak", cat({ tkhd, mdia }));
+    auto moov = box("moov", cat({ mvhd, mvex, trak }));
+
+    std::vector<uint8_t> payload_bytes = { 'A','A','C','1','B','B','B','C','C' }; // sample1=4B, sample2=5B
+    auto tfhd = box("tfhd", std::vector<uint8_t>(8, 0));
+    // trun flags = 0x000201 (data_offset_present | sample_size_present)
+    auto make_trun = [&](uint32_t data_off) {
+        std::vector<uint8_t> p = { 0, 0x00, 0x02, 0x01 };
+        auto sc = be32(2); p.insert(p.end(), sc.begin(), sc.end());
+        auto d0 = be32(data_off); p.insert(p.end(), d0.begin(), d0.end());
+        auto s1 = be32(4); p.insert(p.end(), s1.begin(), s1.end());
+        auto s2 = be32(5); p.insert(p.end(), s2.begin(), s2.end());
+        return box("trun", p);
+    };
+    auto moof_probe = box("moof", box("traf", cat({ tfhd, make_trun(0) })));
+    uint32_t data_off = static_cast<uint32_t>(moof_probe.size() + 8); // right into mdat payload
+    auto moof = box("moof", box("traf", cat({ tfhd, make_trun(data_off) })));
+    auto mdat = box("mdat", payload_bytes);
+
+    auto fmp4 = cat({ ftyp, moov, moof, mdat });
+
+    auto tmp_file = std::filesystem::temp_directory_path() / "lr_test_fmp4_defrag.m4a";
+    std::error_code ec;
+    {
+        std::ofstream f(tmp_file, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(fmp4.data()), static_cast<std::streamsize>(fmp4.size()));
+    }
+
+    assert(lr::defragment_mp4_if_needed(tmp_file));
+    assert(!lr::defragment_mp4_if_needed(tmp_file)); // idempotent on second call
+
+    std::string fixed = read_file_bytes(tmp_file);
+    assert(fixed.size() > 64);
+    assert(fixed.substr(4, 8) == "ftypM4A ");
+    assert(fixed.find("moof") == std::string::npos);
+    assert(fixed.find("AAC1BBBCC") != std::string::npos);
+
+    std::filesystem::remove(tmp_file, ec);
+    std::printf("[PASS] DASH fMP4 (ftypdash -> standard M4A) lossless defragmenter\n");
+}
+
 // Self-mocking PE helper mode so tests exercise real CreateProcessW(ytdlp_exe, ...) without cmd.exe
 int maybe_run_mock_ytdlp(int argc, char** argv) {
     if (argc < 2) return -1;
@@ -2407,6 +2491,7 @@ int main(int argc, char** argv) {
     test_direct_mode_auto_fallback_and_ytdlp();
     test_plex_direct_sync_without_ytdlp();
     test_wheel_ordering();
+    test_defragment_fmp4();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

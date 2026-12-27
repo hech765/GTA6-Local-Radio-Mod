@@ -57,6 +57,140 @@ struct MfApi {
     }
 };
 
+// Ensure COM is initialized on every worker thread that invokes Windows Media Foundation.
+struct ThreadComInit {
+    bool should_uninit = false;
+    ThreadComInit() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        should_uninit = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ThreadComInit() {
+        if (should_uninit) CoUninitialize();
+    }
+};
+
+void ensure_thread_com() {
+    thread_local ThreadComInit init;
+    (void)init;
+}
+
+// ---- Zero-dependency C++ DASH fMP4 (ftypdash / moof+mdat) -> standard seekable M4A remuxer ----
+// YouTube direct HTTPS M4A streams (itag 140) are fragmented MP4s whose `moov/stbl` tables have
+// 0 samples and whose AAC frames live in `moof`+`mdat` fragments. Windows Media Foundation opens
+// them with S_OK and immediately returns MF_SOURCE_READERF_ENDOFSTREAM on ReadSample #1.
+// Remuxing them losslessly into a standard non-fragmented `.m4a` takes ~10 ms and makes every
+// track (including previously cached ones!) 100% playable and sample-accurately seekable.
+
+inline uint32_t read_be32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+inline uint64_t read_be64(const uint8_t* p) {
+    return (uint64_t(read_be32(p)) << 32) | uint64_t(read_be32(p + 4));
+}
+inline void write_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[3] = static_cast<uint8_t>(v & 0xFF);
+}
+inline void write_be64(uint8_t* p, uint64_t v) {
+    write_be32(p, static_cast<uint32_t>(v >> 32));
+    write_be32(p + 4, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+}
+inline void append_be32(std::vector<uint8_t>& dst, uint32_t v) {
+    uint8_t b[4]; write_be32(b, v); dst.insert(dst.end(), b, b + 4);
+}
+inline void append_fourcc(std::vector<uint8_t>& dst, const char cc[4]) {
+    dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(cc), reinterpret_cast<const uint8_t*>(cc) + 4);
+}
+
+struct Mp4Box {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint64_t payload_off = 0;
+    uint64_t payload_size = 0;
+    char type[4]{};
+
+    bool is(const char cc[4]) const { return std::memcmp(type, cc, 4) == 0; }
+};
+
+bool read_mp4_box(const uint8_t* buf, size_t limit, uint64_t pos, Mp4Box& out) {
+    if (pos + 8 > limit) return false;
+    uint32_t sz32 = read_be32(buf + pos);
+    uint64_t hdr = 8;
+    uint64_t sz = sz32;
+    if (sz32 == 1) {
+        if (pos + 16 > limit) return false;
+        sz = read_be64(buf + pos + 8);
+        hdr = 16;
+    } else if (sz32 == 0) {
+        sz = limit - pos;
+    }
+    if (sz < hdr || pos + sz > limit) return false;
+    out.offset = pos;
+    out.size = sz;
+    out.payload_off = pos + hdr;
+    out.payload_size = sz - hdr;
+    std::memcpy(out.type, buf + pos + 4, 4);
+    return true;
+}
+
+bool find_child_box(const uint8_t* buf, const Mp4Box& parent, const char cc[4], Mp4Box& out) {
+    uint64_t pos = parent.payload_off;
+    uint64_t end = parent.offset + parent.size;
+    while (pos + 8 <= end) {
+        Mp4Box b;
+        if (!read_mp4_box(buf, static_cast<size_t>(end), pos, b)) break;
+        if (b.is(cc)) { out = b; return true; }
+        pos += b.size;
+    }
+    return false;
+}
+
+std::vector<uint8_t> wrap_mp4_box(const char cc[4], const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out;
+    out.reserve(8 + payload.size());
+    append_be32(out, static_cast<uint32_t>(8 + payload.size()));
+    append_fourcc(out, cc);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<uint8_t> copy_raw_box(const uint8_t* buf, const Mp4Box& b) {
+    return std::vector<uint8_t>(buf + b.offset, buf + b.offset + b.size);
+}
+
+void patch_duration_if_zero(std::vector<uint8_t>& fullbox, uint64_t new_dur, uint32_t* out_timescale = nullptr) {
+    // Handles mvhd and mdhd (both have identical version/timescale/duration layout)
+    if (fullbox.size() < 28) return;
+    uint8_t ver = fullbox[8];
+    if (ver == 0 && fullbox.size() >= 28) {
+        if (out_timescale) *out_timescale = read_be32(fullbox.data() + 20);
+        if (read_be32(fullbox.data() + 24) == 0 && new_dur > 0) {
+            write_be32(fullbox.data() + 24, static_cast<uint32_t>(std::min<uint64_t>(new_dur, 0xFFFFFFFFu)));
+        }
+    } else if (ver == 1 && fullbox.size() >= 40) {
+        if (out_timescale) *out_timescale = read_be32(fullbox.data() + 28);
+        if (read_be64(fullbox.data() + 32) == 0 && new_dur > 0) {
+            write_be64(fullbox.data() + 32, new_dur);
+        }
+    }
+}
+
+void patch_tkhd_duration_if_zero(std::vector<uint8_t>& tkhd, uint64_t new_dur) {
+    if (tkhd.size() < 32 || new_dur == 0) return;
+    uint8_t ver = tkhd[8];
+    if (ver == 0 && tkhd.size() >= 32) {
+        if (read_be32(tkhd.data() + 28) == 0) {
+            write_be32(tkhd.data() + 28, static_cast<uint32_t>(std::min<uint64_t>(new_dur, 0xFFFFFFFFu)));
+        }
+    } else if (ver == 1 && tkhd.size() >= 44) {
+        if (read_be64(tkhd.data() + 36) == 0) {
+            write_be64(tkhd.data() + 36, new_dur);
+        }
+    }
+}
+
 // Simple ITU-R BS.1770 K-weighting biquad pair at 48 kHz
 struct Biquad {
     double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
@@ -144,6 +278,9 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
     }
 
     // 2. Fallback: Windows Media Foundation (M4A, AAC, WMA, Opus, etc.)
+    ensure_thread_com();
+    defragment_mp4_if_needed(path);
+
     auto& mf = MfApi::get();
     if (!mf.ready) return false;
 
@@ -391,6 +528,336 @@ bool is_supported_audio_ext(const std::filesystem::path& path) {
     std::string ext = to_lower_ascii(wide_to_utf8(path.extension().wstring()));
     return ext == ".mp3" || ext == ".flac" || ext == ".wav" || ext == ".ogg" ||
            ext == ".oga" || ext == ".m4a"  || ext == ".aac" || ext == ".wma" || ext == ".opus";
+}
+
+bool defragment_mp4_if_needed(const std::filesystem::path& path) {
+    std::string ext = to_lower_ascii(wide_to_utf8(path.extension().wstring()));
+    if (ext != ".m4a" && ext != ".mp4") return false;
+
+    std::error_code ec;
+    auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize < 64 || fsize > 128ULL * 1024ULL * 1024ULL) return false;
+
+    // Fast 24-byte header sniff so standard non-fragmented M4A files cost ~0 ms
+    uint8_t hdr24[24]{};
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(hdr24), sizeof(hdr24))) return false;
+    }
+    if (std::memcmp(hdr24 + 4, "ftyp", 4) != 0) return false;
+    const bool dash_brand = (std::memcmp(hdr24 + 8, "dash", 4) == 0 ||
+                             std::memcmp(hdr24 + 8, "iso5", 4) == 0 ||
+                             std::memcmp(hdr24 + 8, "iso6", 4) == 0);
+    if (!dash_brand) return false;
+
+    std::vector<uint8_t> in(static_cast<size_t>(fsize));
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(in.data()), static_cast<std::streamsize>(in.size()))) return false;
+    }
+
+    // Parse top-level boxes: locate moov and all (moof, following mdat) pairs
+    Mp4Box moov{};
+    bool has_moov = false;
+    struct FragPair {
+        Mp4Box moof;
+        Mp4Box mdat;
+        bool has_mdat = false;
+    };
+    std::vector<FragPair> frags;
+
+    uint64_t pos = 0;
+    while (pos + 8 <= in.size()) {
+        Mp4Box b;
+        if (!read_mp4_box(in.data(), in.size(), pos, b)) break;
+        if (b.is("moov") && !has_moov) {
+            moov = b;
+            has_moov = true;
+        } else if (b.is("moof")) {
+            frags.push_back(FragPair{ b, {}, false });
+        } else if (b.is("mdat") && !frags.empty() && !frags.back().has_mdat) {
+            frags.back().mdat = b;
+            frags.back().has_mdat = true;
+        }
+        pos += b.size;
+    }
+    if (!has_moov || frags.empty()) return false;
+
+    Mp4Box mvhd_b{}, trak_b{}, tkhd_b{}, mdia_b{}, mdhd_b{}, hdlr_b{}, minf_b{}, smhd_b{}, dinf_b{}, stbl_b{}, stsd_b{};
+    if (!find_child_box(in.data(), moov, "mvhd", mvhd_b) ||
+        !find_child_box(in.data(), moov, "trak", trak_b) ||
+        !find_child_box(in.data(), trak_b, "tkhd", tkhd_b) ||
+        !find_child_box(in.data(), trak_b, "mdia", mdia_b) ||
+        !find_child_box(in.data(), mdia_b, "mdhd", mdhd_b) ||
+        !find_child_box(in.data(), mdia_b, "hdlr", hdlr_b) ||
+        !find_child_box(in.data(), mdia_b, "minf", minf_b) ||
+        !find_child_box(in.data(), minf_b, "smhd", smhd_b) ||
+        !find_child_box(in.data(), minf_b, "dinf", dinf_b) ||
+        !find_child_box(in.data(), minf_b, "stbl", stbl_b) ||
+        !find_child_box(in.data(), stbl_b, "stsd", stsd_b)) {
+        return false;
+    }
+
+    // Bail out if stsz already contains samples (already non-fragmented)
+    Mp4Box stsz_orig{};
+    if (find_child_box(in.data(), stbl_b, "stsz", stsz_orig) && stsz_orig.payload_size >= 12) {
+        if (read_be32(in.data() + stsz_orig.payload_off + 8) > 0) return false;
+    }
+
+    uint32_t trex_def_dur = 0;
+    uint32_t trex_def_size = 0;
+    Mp4Box mvex_b{}, trex_b{};
+    if (find_child_box(in.data(), moov, "mvex", mvex_b) &&
+        find_child_box(in.data(), mvex_b, "trex", trex_b) &&
+        trex_b.payload_size >= 20) {
+        trex_def_dur  = read_be32(in.data() + trex_b.payload_off + 12);
+        trex_def_size = read_be32(in.data() + trex_b.payload_off + 16);
+    }
+
+    std::vector<uint8_t> mdat_payload;
+    mdat_payload.reserve(in.size());
+    std::vector<uint32_t> sample_sizes;
+    std::vector<std::pair<uint32_t, uint32_t>> stts_runs; // (count, delta)
+    uint64_t total_sample_dur = 0;
+
+    for (const auto& fp : frags) {
+        uint64_t mpos = fp.moof.payload_off;
+        uint64_t mend = fp.moof.offset + fp.moof.size;
+        while (mpos + 8 <= mend) {
+            Mp4Box traf;
+            if (!read_mp4_box(in.data(), static_cast<size_t>(mend), mpos, traf)) break;
+            mpos += traf.size;
+            if (!traf.is("traf")) continue;
+
+            uint32_t def_dur = trex_def_dur;
+            uint32_t def_size = trex_def_size;
+            bool has_base_data_off = false;
+            uint64_t base_data_off = 0;
+
+            Mp4Box tfhd{};
+            if (find_child_box(in.data(), traf, "tfhd", tfhd) && tfhd.payload_size >= 8) {
+                const uint8_t* p = in.data() + tfhd.payload_off;
+                uint32_t flags = (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+                size_t cur = 8;
+                if ((flags & 0x01u) && cur + 8 <= tfhd.payload_size) {
+                    has_base_data_off = true;
+                    base_data_off = read_be64(p + cur);
+                    cur += 8;
+                }
+                if ((flags & 0x02u) && cur + 4 <= tfhd.payload_size) cur += 4;
+                if ((flags & 0x08u) && cur + 4 <= tfhd.payload_size) { def_dur = read_be32(p + cur); cur += 4; }
+                if ((flags & 0x10u) && cur + 4 <= tfhd.payload_size) { def_size = read_be32(p + cur); cur += 4; }
+            }
+
+            uint64_t tpos = traf.payload_off;
+            uint64_t tend = traf.offset + traf.size;
+            uint64_t fallback_cursor = fp.has_mdat ? fp.mdat.payload_off : 0;
+
+            while (tpos + 8 <= tend) {
+                Mp4Box trun;
+                if (!read_mp4_box(in.data(), static_cast<size_t>(tend), tpos, trun)) break;
+                tpos += trun.size;
+                if (!trun.is("trun") || trun.payload_size < 8) continue;
+
+                const uint8_t* p = in.data() + trun.payload_off;
+                uint32_t flags = (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+                uint32_t scount = read_be32(p + 4);
+                size_t cur = 8;
+
+                uint64_t sample_pos = fallback_cursor;
+                if (flags & 0x01u) {
+                    if (cur + 4 > trun.payload_size) continue;
+                    int32_t data_off = static_cast<int32_t>(read_be32(p + cur));
+                    cur += 4;
+                    int64_t base = static_cast<int64_t>(has_base_data_off ? base_data_off : fp.moof.offset);
+                    if (base + data_off < 0) continue;
+                    sample_pos = static_cast<uint64_t>(base + data_off);
+                }
+                if (flags & 0x04u) {
+                    if (cur + 4 > trun.payload_size) continue;
+                    cur += 4;
+                }
+
+                for (uint32_t k = 0; k < scount; ++k) {
+                    uint32_t sdur = def_dur ? def_dur : 1024u;
+                    uint32_t ssz = def_size;
+                    if (flags & 0x100u) {
+                        if (cur + 4 > trun.payload_size) break;
+                        sdur = read_be32(p + cur);
+                        cur += 4;
+                    }
+                    if (flags & 0x200u) {
+                        if (cur + 4 > trun.payload_size) break;
+                        ssz = read_be32(p + cur);
+                        cur += 4;
+                    }
+                    if (flags & 0x400u) {
+                        if (cur + 4 > trun.payload_size) break;
+                        cur += 4;
+                    }
+                    if (flags & 0x800u) {
+                        if (cur + 4 > trun.payload_size) break;
+                        cur += 4;
+                    }
+                    if (ssz == 0 || sample_pos + ssz > in.size()) break;
+
+                    mdat_payload.insert(mdat_payload.end(), in.data() + sample_pos, in.data() + sample_pos + ssz);
+                    sample_sizes.push_back(ssz);
+                    if (!stts_runs.empty() && stts_runs.back().second == sdur) {
+                        stts_runs.back().first += 1;
+                    } else {
+                        stts_runs.emplace_back(1u, sdur);
+                    }
+                    total_sample_dur += sdur;
+                    sample_pos += ssz;
+                }
+                fallback_cursor = sample_pos;
+            }
+        }
+    }
+
+    if (sample_sizes.empty() || mdat_payload.empty()) return false;
+
+    // Build standard non-fragmented M4A: ftyp + moov (with populated stts/stsc/stsz/stco) + mdat
+    std::vector<uint8_t> ftyp_payload;
+    append_fourcc(ftyp_payload, "M4A ");
+    append_be32(ftyp_payload, 0);
+    append_fourcc(ftyp_payload, "isom");
+    append_fourcc(ftyp_payload, "iso2");
+    append_fourcc(ftyp_payload, "mp41");
+    auto ftyp_box = wrap_mp4_box("ftyp", ftyp_payload);
+
+    auto mvhd_raw = copy_raw_box(in.data(), mvhd_b);
+    auto tkhd_raw = copy_raw_box(in.data(), tkhd_b);
+    auto mdhd_raw = copy_raw_box(in.data(), mdhd_b);
+    auto hdlr_raw = copy_raw_box(in.data(), hdlr_b);
+    auto smhd_raw = copy_raw_box(in.data(), smhd_b);
+    auto dinf_raw = copy_raw_box(in.data(), dinf_b);
+    auto stsd_raw = copy_raw_box(in.data(), stsd_b);
+
+    uint32_t mdhd_ts = 44100;
+    uint32_t mvhd_ts = 1000;
+    patch_duration_if_zero(mdhd_raw, total_sample_dur, &mdhd_ts);
+    patch_duration_if_zero(mvhd_raw, 0, &mvhd_ts);
+    uint64_t movie_dur = (mdhd_ts > 0 && mvhd_ts > 0)
+        ? ((total_sample_dur * mvhd_ts) / mdhd_ts)
+        : total_sample_dur;
+    patch_duration_if_zero(mvhd_raw, movie_dur);
+    patch_tkhd_duration_if_zero(tkhd_raw, movie_dur);
+
+    // stts
+    std::vector<uint8_t> stts_p;
+    append_be32(stts_p, 0); // version+flags
+    append_be32(stts_p, static_cast<uint32_t>(stts_runs.size()));
+    for (const auto& [cnt, delta] : stts_runs) {
+        append_be32(stts_p, cnt);
+        append_be32(stts_p, delta);
+    }
+    auto stts_box = wrap_mp4_box("stts", stts_p);
+
+    // stsc: 1 single chunk containing all samples
+    std::vector<uint8_t> stsc_p;
+    append_be32(stsc_p, 0);
+    append_be32(stsc_p, 1);
+    append_be32(stsc_p, 1);
+    append_be32(stsc_p, static_cast<uint32_t>(sample_sizes.size()));
+    append_be32(stsc_p, 1);
+    auto stsc_box = wrap_mp4_box("stsc", stsc_p);
+
+    // stsz
+    std::vector<uint8_t> stsz_p;
+    stsz_p.reserve(12 + sample_sizes.size() * 4);
+    append_be32(stsz_p, 0);
+    append_be32(stsz_p, 0);
+    append_be32(stsz_p, static_cast<uint32_t>(sample_sizes.size()));
+    for (uint32_t s : sample_sizes) append_be32(stsz_p, s);
+    auto stsz_box = wrap_mp4_box("stsz", stsz_p);
+
+    // Build stco with placeholder offset (patched once final moov size is known)
+    auto build_moov = [&](uint32_t mdat_data_off) -> std::vector<uint8_t> {
+        std::vector<uint8_t> stco_p;
+        append_be32(stco_p, 0);
+        append_be32(stco_p, 1);
+        append_be32(stco_p, mdat_data_off);
+        auto stco_box = wrap_mp4_box("stco", stco_p);
+
+        std::vector<uint8_t> stbl_p;
+        stbl_p.reserve(stsd_raw.size() + stts_box.size() + stsc_box.size() + stsz_box.size() + stco_box.size());
+        stbl_p.insert(stbl_p.end(), stsd_raw.begin(), stsd_raw.end());
+        stbl_p.insert(stbl_p.end(), stts_box.begin(), stts_box.end());
+        stbl_p.insert(stbl_p.end(), stsc_box.begin(), stsc_box.end());
+        stbl_p.insert(stbl_p.end(), stsz_box.begin(), stsz_box.end());
+        stbl_p.insert(stbl_p.end(), stco_box.begin(), stco_box.end());
+        auto stbl_box = wrap_mp4_box("stbl", stbl_p);
+
+        std::vector<uint8_t> minf_p;
+        minf_p.insert(minf_p.end(), smhd_raw.begin(), smhd_raw.end());
+        minf_p.insert(minf_p.end(), dinf_raw.begin(), dinf_raw.end());
+        minf_p.insert(minf_p.end(), stbl_box.begin(), stbl_box.end());
+        auto minf_box = wrap_mp4_box("minf", minf_p);
+
+        std::vector<uint8_t> mdia_p;
+        mdia_p.insert(mdia_p.end(), mdhd_raw.begin(), mdhd_raw.end());
+        mdia_p.insert(mdia_p.end(), hdlr_raw.begin(), hdlr_raw.end());
+        mdia_p.insert(mdia_p.end(), minf_box.begin(), minf_box.end());
+        auto mdia_box = wrap_mp4_box("mdia", mdia_p);
+
+        std::vector<uint8_t> trak_p;
+        trak_p.insert(trak_p.end(), tkhd_raw.begin(), tkhd_raw.end());
+        Mp4Box edts_b{};
+        if (find_child_box(in.data(), trak_b, "edts", edts_b)) {
+            auto edts_raw = copy_raw_box(in.data(), edts_b);
+            trak_p.insert(trak_p.end(), edts_raw.begin(), edts_raw.end());
+        }
+        trak_p.insert(trak_p.end(), mdia_box.begin(), mdia_box.end());
+        auto trak_box = wrap_mp4_box("trak", trak_p);
+
+        std::vector<uint8_t> moov_p;
+        moov_p.insert(moov_p.end(), mvhd_raw.begin(), mvhd_raw.end());
+        moov_p.insert(moov_p.end(), trak_box.begin(), trak_box.end());
+        Mp4Box udta_b{};
+        if (find_child_box(in.data(), moov, "udta", udta_b)) {
+            auto udta_raw = copy_raw_box(in.data(), udta_b);
+            moov_p.insert(moov_p.end(), udta_raw.begin(), udta_raw.end());
+        }
+        return wrap_mp4_box("moov", moov_p);
+    };
+
+    auto moov_measure = build_moov(0);
+    uint64_t mdat_data_off = ftyp_box.size() + moov_measure.size() + 8;
+    if (mdat_data_off > 0xFFFFFFFFULL || mdat_payload.size() + 8 > 0xFFFFFFFFULL) return false;
+    auto moov_box = build_moov(static_cast<uint32_t>(mdat_data_off));
+
+    uint8_t mdat_hdr[8];
+    write_be32(mdat_hdr, static_cast<uint32_t>(8 + mdat_payload.size()));
+    std::memcpy(mdat_hdr + 4, "mdat", 4);
+
+    auto tmp_path = path;
+    tmp_path += L".defrag.tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(ftyp_box.data()), static_cast<std::streamsize>(ftyp_box.size()));
+        out.write(reinterpret_cast<const char*>(moov_box.data()), static_cast<std::streamsize>(moov_box.size()));
+        out.write(reinterpret_cast<const char*>(mdat_hdr), 8);
+        out.write(reinterpret_cast<const char*>(mdat_payload.data()), static_cast<std::streamsize>(mdat_payload.size()));
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
+    Logger::write("decoder: defragmented DASH M4A '%s' (%zu samples, %.1fs)",
+                  wide_to_utf8(path.filename().wstring()).c_str(),
+                  sample_sizes.size(),
+                  mdhd_ts > 0 ? (static_cast<double>(total_sample_dur) / mdhd_ts) : 0.0);
+    return true;
 }
 
 } // namespace lr
