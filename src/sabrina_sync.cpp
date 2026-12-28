@@ -520,7 +520,38 @@ SabrinaSync::~SabrinaSync() {
     stop();
 }
 
-void SabrinaSync::configure(const SyncConfig& cfg, TrackReadyCallback on_track_ready) {
+SyncWheelError format_sync_error_for_wheel(const std::string& raw_err,
+                                           bool missing_ytdlp,
+                                           bool download_failed) {
+    if (missing_ytdlp) {
+        return { "yt-dlp.exe missing", "Run Install-Local-Radio.cmd" };
+    }
+    std::string low = to_lower_ascii(raw_err);
+    if (low.find("plex") != std::string::npos || low.find("token") != std::string::npos) {
+        return { "Plex server unreachable", "Check plex_url & plex_token" };
+    }
+    if (low.find("backend") != std::string::npos || low.find("sabrina") != std::string::npos) {
+        return { "Sabrina backend offline", "Start backend or set mode=auto" };
+    }
+    if (low.find("private") != std::string::npos ||
+        low.find("http 404") != std::string::npos ||
+        low.find("http 403") != std::string::npos ||
+        low.find("http 401") != std::string::npos ||
+        low.find("__next_data__") != std::string::npos ||
+        low.find("missing entity") != std::string::npos ||
+        low.find("tidalmediasessionmetadata") != std::string::npos ||
+        low.find("no playable") != std::string::npos) {
+        return { "Playlist private or invalid", "Make playlist Public & check links.txt" };
+    }
+    if (download_failed) {
+        return { "Audio download failed", "Update yt-dlp & check local_radio.log" };
+    }
+    return { "Link sync failed", "Check links.txt & local_radio.log" };
+}
+
+void SabrinaSync::configure(const SyncConfig& cfg,
+                            TrackReadyCallback on_track_ready,
+                            SyncStatusCallback on_status) {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_ = cfg;
     cfg_.mode = normalize_sync_mode(cfg_.mode);
@@ -533,6 +564,7 @@ void SabrinaSync::configure(const SyncConfig& cfg, TrackReadyCallback on_track_r
     cfg_.job_timeout_ms = std::clamp(cfg_.job_timeout_ms > 0 ? cfg_.job_timeout_ms : 180000, 5000, 600000);
     session_id_ = is_valid_session_id(cfg_.session_id) ? cfg_.session_id : generate_session_id();
     on_track_ready_ = std::move(on_track_ready);
+    on_status_ = std::move(on_status);
     logged_missing_ytdlp_.store(false, std::memory_order_relaxed);
 }
 
@@ -692,7 +724,9 @@ int SabrinaSync::sync_plex_link(const SyncStation& st,
                                 SyncedTrackStore& store,
                                 std::unordered_set<std::string>& seen_keys,
                                 const TrackReadyCallback& cb,
-                                const std::atomic<bool>& running_flag) const {
+                                const std::atomic<bool>& running_flag,
+                                bool* out_had_cached,
+                                std::string* out_err) const {
     const int max_tracks_int = (cfg.max_tracks_per_link > 0) ? cfg.max_tracks_per_link : 10000;
     const size_t max_tracks = static_cast<size_t>(max_tracks_int);
 
@@ -703,6 +737,7 @@ int SabrinaSync::sync_plex_link(const SyncStation& st,
     std::string effective_token;
     if (!resolve_plex_direct(link.url, cfg.plex_url, cfg.plex_token, max_tracks_int, res, &res_err, &effective_token) ||
         res.tracks.empty()) {
+        if (out_err) *out_err = res_err.empty() ? "plex: no tracks found" : ("plex: " + res_err);
         Logger::write("plex[%s]: failed to resolve %s (%s)",
                       st.name.c_str(), link.url.c_str(),
                       res_err.empty() ? "no tracks found" : res_err.c_str());
@@ -730,7 +765,10 @@ int SabrinaSync::sync_plex_link(const SyncStation& st,
 
         std::string tid = !tr.id.empty() ? tr.id : tr.direct_audio_url;
         std::string sync_key = sanitize_tsv_field("plex:" + tid);
-        if (store.is_synced(sync_key, st.dir)) continue;
+        if (store.is_synced(sync_key, st.dir)) {
+            if (out_had_cached) *out_had_cached = true;
+            continue;
+        }
         if (!seen_keys.insert(sync_key).second) continue;
 
         std::string title = tr.title.empty() ? tid : tr.title;
@@ -775,12 +813,14 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
     SyncConfig cfg;
     std::string session_id;
     TrackReadyCallback cb;
+    SyncStatusCallback status_cb;
     std::vector<SyncStation> stations;
     {
         std::lock_guard<std::mutex> lk(mu_);
         cfg = cfg_;
         session_id = session_id_.empty() ? generate_session_id() : session_id_;
         cb = on_track_ready_;
+        status_cb = on_status_;
         stations = stations_;
     }
 
@@ -808,9 +848,17 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
     } else if (mode == "sabrina") {
         if (base_url.empty()) {
             Logger::write("sabrina: mode=sabrina requires a non-empty backend_url");
+            if (status_cb) {
+                auto err = format_sync_error_for_wheel("sabrina backend offline", false, false);
+                for (const auto& st : active_stations) status_cb(st.station_idx, err.title, err.subtitle);
+            }
             return 0;
         }
         if (!check_backend_health(base_url, session_id, 5000, true)) {
+            if (status_cb) {
+                auto err = format_sync_error_for_wheel("sabrina backend offline", false, false);
+                for (const auto& st : active_stations) status_cb(st.station_idx, err.title, err.subtitle);
+            }
             return 0;
         }
         use_direct = false;
@@ -833,14 +881,14 @@ int SabrinaSync::sync_once(const std::atomic<bool>& running_flag) {
         }
         for (const auto& st : active_stations) {
             if (!running_flag.load(std::memory_order_relaxed)) break;
-            total_downloaded += sync_station_direct(st, cfg, ytdlp_exe, cb, running_flag);
+            total_downloaded += sync_station_direct(st, cfg, ytdlp_exe, cb, status_cb, running_flag);
         }
         return total_downloaded;
     }
 
     for (const auto& st : active_stations) {
         if (!running_flag.load(std::memory_order_relaxed)) break;
-        total_downloaded += sync_station(st, cfg, base_url, session_id, cb, running_flag);
+        total_downloaded += sync_station(st, cfg, base_url, session_id, cb, status_cb, running_flag);
     }
     return total_downloaded;
 }
@@ -849,6 +897,7 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
                                      const SyncConfig& cfg,
                                      const std::filesystem::path& ytdlp_exe,
                                      const TrackReadyCallback& cb,
+                                     const SyncStatusCallback& status_cb,
                                      const std::atomic<bool>& running_flag) const {
     auto links = parse_links_file(st.dir / L"links.txt");
     if (links.empty()) return 0;
@@ -861,16 +910,24 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
 
     std::unordered_set<std::string> seen_keys;
     int downloaded = 0;
+    bool any_missing_ytdlp = false;
+    bool any_download_failed = false;
+    bool any_already_cached = false;
+    std::string last_err;
 
     for (const auto& link : links) {
         if (!running_flag.load(std::memory_order_relaxed)) break;
 
         if (link.platform == LinkPlatform::Plex) {
-            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag);
+            std::string plex_err;
+            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag,
+                                         &any_already_cached, &plex_err);
+            if (!plex_err.empty()) last_err = std::move(plex_err);
             continue;
         }
 
         if (ytdlp_exe.empty()) {
+            any_missing_ytdlp = true;
             if (!logged_missing_ytdlp_.exchange(true, std::memory_order_relaxed)) {
                 Logger::write("stream: Direct Mode requires yt-dlp.exe for %s links (not found in tools\\yt-dlp.exe, mod folder, or PATH) — run Install-Local-Radio.cmd to install it automatically; Plex and offline cached tracks remain playable",
                               platform_name(link.platform));
@@ -898,9 +955,10 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
         }
 
         if (!resolved || res.tracks.empty()) {
+            last_err = res_err.empty() ? "no tracks found" : res_err;
             Logger::write("direct[%s]: failed to resolve %s (%s)",
                           st.name.c_str(), link.url.c_str(),
-                          res_err.empty() ? "no tracks found" : res_err.c_str());
+                          last_err.c_str());
             continue;
         }
 
@@ -930,7 +988,10 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
             if (tid.empty()) continue;
 
             std::string sync_key = sanitize_tsv_field(to_lower_ascii(prov) + ":" + tid);
-            if (store.is_synced(sync_key, st.dir)) continue;
+            if (store.is_synced(sync_key, st.dir)) {
+                any_already_cached = true;
+                continue;
+            }
             if (!seen_keys.insert(sync_key).second) continue;
             pending_tracks.push_back(DirectCandidate{&tr, std::move(sync_key)});
         }
@@ -1023,6 +1084,8 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
                 if (downloaded_path.empty() && running_flag.load(std::memory_order_relaxed)) {
                     dl_err.clear();
                     if (!download_youtube_audio_ytdlp(ytdlp_exe, item.video_id, stem_path, running_flag, downloaded_path, &dl_err)) {
+                        any_download_failed = true;
+                        last_err = dl_err;
                         Logger::write("direct[%s]: download failed for '%s' (%s): %s",
                                       st.name.c_str(), label.c_str(), item.video_id.c_str(), dl_err.c_str());
                         continue;
@@ -1058,6 +1121,11 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
         }
     }
 
+    if (running_flag.load(std::memory_order_relaxed) && downloaded == 0 && !any_already_cached && status_cb) {
+        auto err = format_sync_error_for_wheel(last_err, any_missing_ytdlp, any_download_failed);
+        status_cb(st.station_idx, err.title, err.subtitle);
+    }
+
     return downloaded;
 }
 
@@ -1066,6 +1134,7 @@ int SabrinaSync::sync_station(const SyncStation& st,
                               const std::string& base_url,
                               const std::string& session_id,
                               const TrackReadyCallback& cb,
+                              const SyncStatusCallback& status_cb,
                               const std::atomic<bool>& running_flag) const {
     auto links = parse_links_file(st.dir / L"links.txt");
     if (links.empty()) return 0;
@@ -1083,6 +1152,9 @@ int SabrinaSync::sync_station(const SyncStation& st,
 
     std::unordered_set<std::string> seen_keys;
     int downloaded = 0;
+    bool any_already_cached = false;
+    bool any_download_failed = false;
+    std::string last_err;
 
     struct PendingTrack {
         std::string track_id;
@@ -1095,7 +1167,10 @@ int SabrinaSync::sync_station(const SyncStation& st,
         if (!running_flag.load(std::memory_order_relaxed)) break;
 
         if (link.platform == LinkPlatform::Plex) {
-            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag);
+            std::string plex_err;
+            downloaded += sync_plex_link(st, link, cfg, store, seen_keys, cb, running_flag,
+                                         &any_already_cached, &plex_err);
+            if (!plex_err.empty()) last_err = std::move(plex_err);
             continue;
         }
 
@@ -1105,6 +1180,9 @@ int SabrinaSync::sync_station(const SyncStation& st,
         std::string resolve_body = "{\"url\":" + json::escape_string(link.url) + "}";
         auto resolve_resp = http::request("POST", base_url + "/api/resolve", resolve_body, json_headers, 30000);
         if (!resolve_resp.ok()) {
+            last_err = resolve_resp.error.empty()
+                ? ("HTTP " + std::to_string(resolve_resp.status_code))
+                : resolve_resp.error;
             Logger::write("sabrina[%s]: /api/resolve failed for %s (HTTP %d, %s)",
                           st.name.c_str(), link.url.c_str(), resolve_resp.status_code, resolve_resp.error.c_str());
             continue;
@@ -1149,6 +1227,7 @@ int SabrinaSync::sync_station(const SyncStation& st,
 
             std::string sync_key = sanitize_tsv_field(to_lower_ascii(prov) + ":" + tid);
             if (store.is_synced(sync_key, st.dir)) {
+                any_already_cached = true;
                 continue;
             }
             if (!seen_keys.insert(sync_key).second) {
@@ -1288,11 +1367,15 @@ int SabrinaSync::sync_station(const SyncStation& st,
                                 cb(st.station_idx, dest_path);
                             }
                         } else {
+                            any_download_failed = true;
+                            last_err = dl_err;
                             Logger::write("sabrina[%s]: stream download failed for job %s (%s)",
                                           st.name.c_str(), aj.job_id.c_str(), dl_err.c_str());
                         }
                         aj.done = true;
                     } else if (aj.status == "failed" || aj.status == "cancelled") {
+                        any_download_failed = true;
+                        last_err = aj.error_msg;
                         Logger::write("sabrina[%s]: job %s %s (%s)",
                                       st.name.c_str(), aj.job_id.c_str(), aj.status.c_str(), aj.error_msg.c_str());
                         aj.done = true;
@@ -1304,6 +1387,7 @@ int SabrinaSync::sync_station(const SyncStation& st,
                 first_iteration = false;
                 if (remaining == 0) break;
                 if (std::chrono::steady_clock::now() >= deadline) {
+                    any_download_failed = true;
                     Logger::write("sabrina[%s]: batch timed out with %zu unfinished job(s)",
                                   st.name.c_str(), remaining);
                     break;
@@ -1311,6 +1395,11 @@ int SabrinaSync::sync_station(const SyncStation& st,
                 interruptible_sleep_ms(cfg.poll_interval_ms, running_flag);
             }
         }
+    }
+
+    if (running_flag.load(std::memory_order_relaxed) && downloaded == 0 && !any_already_cached && status_cb) {
+        auto err = format_sync_error_for_wheel(last_err, false, any_download_failed);
+        status_cb(st.station_idx, err.title, err.subtitle);
     }
 
     return downloaded;

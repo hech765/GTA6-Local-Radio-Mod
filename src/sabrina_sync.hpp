@@ -62,6 +62,17 @@ struct SyncStation {
 };
 
 using TrackReadyCallback = std::function<void(int station_idx, const std::filesystem::path& file_path)>;
+using SyncStatusCallback = std::function<void(int station_idx, const std::string& title, const std::string& subtitle)>;
+
+struct SyncWheelError {
+    std::string title;
+    std::string subtitle;
+};
+
+// Map an internal sync error string into a concise, actionable wheel title + subtitle.
+SyncWheelError format_sync_error_for_wheel(const std::string& raw_err,
+                                           bool missing_ytdlp,
+                                           bool download_failed);
 
 // ---- Platform & link helpers ----
 
@@ -123,9 +134,11 @@ public:
     SabrinaSync(const SabrinaSync&) = delete;
     SabrinaSync& operator=(const SabrinaSync&) = delete;
 
-    // Set sync configuration and track-ready callback (safe to call before start()).
-    // Note: on_track_ready is ALWAYS invoked without holding any internal SabrinaSync mutex.
-    void configure(const SyncConfig& cfg, TrackReadyCallback on_track_ready);
+    // Set sync configuration and track-ready / optional status callback (safe to call before start()).
+    // Note: callbacks are ALWAYS invoked without holding any internal SabrinaSync mutex.
+    void configure(const SyncConfig& cfg,
+                   TrackReadyCallback on_track_ready,
+                   SyncStatusCallback on_status = {});
 
     // Register station folders to monitor for links.txt.
     void set_stations(std::vector<SyncStation> stations);
@@ -156,11 +169,13 @@ private:
                      const std::string& base_url,
                      const std::string& session_id,
                      const TrackReadyCallback& cb,
+                     const SyncStatusCallback& status_cb,
                      const std::atomic<bool>& running_flag) const;
     int sync_station_direct(const SyncStation& st,
                             const SyncConfig& cfg,
                             const std::filesystem::path& ytdlp_exe,
                             const TrackReadyCallback& cb,
+                            const SyncStatusCallback& status_cb,
                             const std::atomic<bool>& running_flag) const;
     int sync_plex_link(const SyncStation& st,
                        const StreamLink& link,
@@ -168,7 +183,9 @@ private:
                        SyncedTrackStore& store,
                        std::unordered_set<std::string>& seen_keys,
                        const TrackReadyCallback& cb,
-                       const std::atomic<bool>& running_flag) const;
+                       const std::atomic<bool>& running_flag,
+                       bool* out_had_cached = nullptr,
+                       std::string* out_err = nullptr) const;
     bool check_backend_health(const std::string& base_url,
                               const std::string& session_id,
                               int timeout_ms = 1500,
@@ -188,6 +205,7 @@ private:
     SyncConfig cfg_;
     std::string session_id_;
     TrackReadyCallback on_track_ready_;
+    SyncStatusCallback on_status_;
     std::vector<SyncStation> stations_;
 
     std::atomic<bool> running_{false};

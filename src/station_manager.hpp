@@ -52,6 +52,8 @@ struct StationData {
     bool radio_clock = true;
     float volume = 1.0f;
     bool has_stream_links = false;
+    std::string sync_status_title;
+    std::string sync_status_subtitle;
 
     std::vector<TrackItem> tracks;
     std::vector<size_t> order;
@@ -94,11 +96,28 @@ private:
 
     void control_loop();
     void decoder_loop();
+    void prefetch_loop();
 
     void switch_to_station(int idx);
     void handle_control_action(ControlAction act, int tuned_idx, bool& out_bump_toast);
     void publish_now_playing(int idx);
     void on_track_ready(int station_idx, const std::filesystem::path& path);
+    void on_sync_status(int station_idx, const std::string& title, const std::string& subtitle);
+    void request_prefetch_next(int station_idx);
+
+    struct PrefetchJob {
+        std::filesystem::path path;
+        std::filesystem::path station_dir;
+        bool has_replaygain = false;
+        float replaygain_db = 0.0f;
+        uint64_t seq = 0;
+    };
+    struct PrefetchedCover {
+        std::filesystem::path path;
+        uint64_t hash = 0;
+        std::vector<uint8_t> rgba;
+        bool valid = false;
+    };
 
     std::filesystem::path base_dir_;
     GlobalConfig cfg_;
@@ -111,6 +130,12 @@ private:
     std::condition_variable cv_;
     std::vector<StationData> stations_;
 
+    std::mutex prefetch_mu_;
+    std::condition_variable prefetch_cv_;
+    PrefetchJob prefetch_job_;
+    PrefetchedCover prefetched_cover_;
+    uint64_t prefetch_seq_ = 0;
+
     uintptr_t game_image_ = 0;
     std::atomic<bool> running_{false};
     int active_idx_ = -1;
@@ -120,6 +145,7 @@ private:
 
     std::thread control_thread_;
     std::thread decoder_thread_;
+    std::thread prefetch_thread_;
 };
 
 } // namespace lr

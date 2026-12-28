@@ -23,11 +23,13 @@ $Repo = 'hech765/GTA6-Local-Radio-Mod'
 $AsiName = 'local_radio.asi'
 $RunnerMarkers = @(
     'vodka.exe', 'vodka-launcher.exe',
-    'larp.exe', 'larp-launcher.exe', 'larpslop.exe', 'larpcity.exe', 'lmb.toml',
+    'larp.exe', 'larp-launcher.exe', 'larpslop.exe', 'larpcity.exe', 'lmb.toml', 'lmb.exe', 'lmb-launcher.exe',
+    'anachronic.exe', 'anachronic-launcher.exe',
     'victory.exe', 'vesper.exe', 'yotikz.exe',
     'foxhound.exe', 'darner.exe', 'oceandrive.exe',
     'vise.exe', 'vise-core.dll'
 )
+$GenericAsiLoaders = @('dinput8.dll', 'winmm.dll', 'version.dll', 'xinput1_3.dll', 'dsound.dll')
 
 function Show-Header {
     try { Clear-Host } catch {}
@@ -46,8 +48,20 @@ function Test-HasRunnerExe([string]$Dir) {
     return $false
 }
 
+function Test-IsGenericModFolder([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    $hasMods = (Test-Path -LiteralPath (Join-Path $Dir 'mods') -PathType Container) -or
+               (Test-Path -LiteralPath (Join-Path $Dir 'plugins') -PathType Container)
+    if (-not $hasMods) { return $false }
+    foreach ($dll in $GenericAsiLoaders) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $dll) -PathType Leaf) { return $true }
+    }
+    return $false
+}
+
 function Find-RunnerFolders {
-    $found = New-Object System.Collections.Generic.List[string]
+    $direct = New-Object System.Collections.Generic.List[object]
+    $generic = New-Object System.Collections.Generic.List[object]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $roots = @(
@@ -59,20 +73,32 @@ function Find-RunnerFolders {
         (Join-Path $env:USERPROFILE 'Downloads')
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 
-    foreach ($r in $roots) {
-        if (Test-HasRunnerExe $r) {
-            $full = (Resolve-Path -LiteralPath $r).Path
-            if ($seen.Add($full)) { $found.Add($full) }
+    $inspectDir = {
+        param([string]$CandidateDir)
+        $full = (Resolve-Path -LiteralPath $CandidateDir -ErrorAction SilentlyContinue).Path
+        if (-not $full -or $seen.Contains($full)) { return }
+        if (Test-HasRunnerExe $full) {
+            $null = $seen.Add($full)
+            $direct.Add([pscustomobject]@{ Path = $full; Generic = $false })
+        } elseif (Test-IsGenericModFolder $full) {
+            $null = $seen.Add($full)
+            $generic.Add([pscustomobject]@{ Path = $full; Generic = $true })
         }
+    }
+
+    foreach ($r in $roots) {
+        & $inspectDir $r
         try {
             Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                if (Test-HasRunnerExe $_.FullName) {
-                    if ($seen.Add($_.FullName)) { $found.Add($_.FullName) }
-                }
+                & $inspectDir $_.FullName
             }
         } catch {}
     }
-    return ,$found
+
+    $combined = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $direct) { $combined.Add($d) }
+    foreach ($g in $generic) { $combined.Add($g) }
+    return ,$combined
 }
 
 function Select-FolderGui {
@@ -101,14 +127,16 @@ function Pick-RunnerFolder {
     }
 
     if (-not $runnerDir) {
-        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, VISE, etc.)...' -ForegroundColor DarkGray
+        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, Anachronic, VISE, etc.)...' -ForegroundColor DarkGray
         $candidates = Find-RunnerFolders
 
         if ($candidates.Count -gt 0) {
             Write-Host ''
             Write-Host 'Found runner folder(s):' -ForegroundColor Yellow
             for ($i = 0; $i -lt $candidates.Count; $i++) {
-                Write-Host ("  [{0}] {1}" -f ($i + 1), $candidates[$i])
+                $item = $candidates[$i]
+                $tag = if ($item.Generic) { ' (generic mods folder)' } else { '' }
+                Write-Host ("  [{0}] {1}{2}" -f ($i + 1), $item.Path, $tag)
             }
             Write-Host '  [B] Browse for another folder...'
             Write-Host ''
@@ -117,7 +145,7 @@ function Pick-RunnerFolder {
             if ($pick -match '^[0-9]+$') {
                 $idx = [int]$pick - 1
                 if ($idx -ge 0 -and $idx -lt $candidates.Count) {
-                    $runnerDir = $candidates[$idx]
+                    $runnerDir = $candidates[$idx].Path
                 }
             } elseif ($pick -ieq 'B') {
                 $runnerDir = Select-FolderGui
@@ -143,7 +171,7 @@ function Pick-RunnerFolder {
     if ((Test-Path -LiteralPath (Join-Path $runnerDir 'game_scarlett_master.exe')) -and -not (Test-HasRunnerExe $runnerDir)) {
         Write-Host ''
         Write-Host 'WARNING: That looks like the GTA VI game data folder (game_scarlett_master.exe).' -ForegroundColor Yellow
-        Write-Host 'You should normally select the folder containing your runner (vodka.exe, larp.exe, larp-launcher.exe, etc.) instead.' -ForegroundColor Yellow
+        Write-Host 'You should normally select the folder containing your runner (vodka.exe, larp.exe, anachronic.exe, etc.) instead.' -ForegroundColor Yellow
         $cont = Read-Host 'Install here anyway? (y/N)'
         if ($cont -ine 'y') { return $null }
     }
@@ -241,7 +269,7 @@ function Install-YtDlp([string]$TargetDir) {
         if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) {
             New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
         }
-        Write-Host 'Downloading official yt-dlp_win.zip (one-folder build — zero temp unpacking lag)...' -ForegroundColor Cyan
+        Write-Host 'Downloading official yt-dlp_win.zip (one-folder build - zero temp unpacking lag)...' -ForegroundColor Cyan
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = 'SilentlyContinue'
         Invoke-WebRequest -Uri $ytdlpZipUrl -OutFile $tempZip -UseBasicParsing
@@ -293,7 +321,7 @@ function Install-YtDlp([string]$TargetDir) {
         Write-Host ''
         Write-Host "WARNING: Could not install yt-dlp_win.zip: $($_.Exception.Message)" -ForegroundColor Yellow
         Write-Host 'The main Local Radio mod still works normally for local music files & Plex.' -ForegroundColor DarkGray
-        Write-Host "You can retry anytime via option [4] or manually extract yt-dlp_win.zip into: $destDir" -ForegroundColor DarkGray
+        Write-Host "You can retry anytime via option [6] or manually extract yt-dlp_win.zip into: $destDir" -ForegroundColor DarkGray
         return $false
     } finally {
         $ProgressPreference = $prevProgress
@@ -470,7 +498,7 @@ function Do-Install {
     if ($ytdlpActive) {
         Write-Host "  yt-dlp:   $ytdlpActive (zero-server streaming links ready)"
     } else {
-        Write-Host '  yt-dlp:   Not installed (run option [4] anytime for zero-server streaming links)' -ForegroundColor DarkGray
+        Write-Host '  yt-dlp:   Not installed (run option [6] anytime for zero-server streaming links)' -ForegroundColor DarkGray
     }
     if ($primaryLinks) {
         Write-Host "  Links:    $primaryLinks" -ForegroundColor Cyan
@@ -568,6 +596,169 @@ function Do-OpenStations {
     Start-Process explorer.exe -ArgumentList "`"$stationsDir`""
 }
 
+function Do-AddStation {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    $stationsDir = Join-Path $targetDir 'stations'
+    if (-not (Test-Path -LiteralPath $stationsDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $stationsDir | Out-Null
+    }
+
+    Write-Host ''
+    Write-Host 'Create a new custom radio station on the GTA VI radio wheel.' -ForegroundColor Cyan
+    $rawName = Read-Host 'Station name (e.g. Vice Synthwave, 90s Hip-Hop)'
+    if ([string]::IsNullOrWhiteSpace($rawName)) {
+        Write-Host 'Cancelled.' -ForegroundColor Yellow
+        return
+    }
+    $cleanName = ($rawName -replace '[<>:"/\\|?*]', '').Trim().Trim('.')
+    if ([string]::IsNullOrWhiteSpace($cleanName)) {
+        Write-Host 'ERROR: Station name contains only invalid folder characters.' -ForegroundColor Red
+        return
+    }
+
+    $stationDir = Join-Path $stationsDir $cleanName
+    $linksPath = Ensure-LinksFile $stationsDir $cleanName
+    Write-Host ''
+    Write-Host "Station ready: $stationDir" -ForegroundColor Green
+    Write-Host "  - Drop local audio files (.mp3/.flac/.m4a/.wav/.ogg) into this folder, OR" -ForegroundColor DarkGray
+    Write-Host "  - Paste streaming links (Spotify/Apple/YT/Tidal/Deezer/Qobuz/Plex) into links.txt" -ForegroundColor DarkGray
+    Write-Host ''
+
+    $openLinks = Read-Host 'Open links.txt in Notepad now? (Y/n)'
+    if ($openLinks -ine 'n') {
+        Start-Process notepad.exe -ArgumentList "`"$linksPath`""
+    }
+    $openDir = Read-Host 'Open the new station folder (for local files / icon.png)? (y/N)'
+    if ($openDir -ieq 'y') {
+        Start-Process explorer.exe -ArgumentList "`"$stationDir`""
+    }
+}
+
+function Do-Diagnostics {
+    $runnerDir = Pick-RunnerFolder
+    if (-not $runnerDir) { return }
+    $targetDir = Resolve-TargetDir $runnerDir
+    $stationsDir = Join-Path $targetDir 'stations'
+    $asiPath = Join-Path $targetDir $AsiName
+    $iniPath = Join-Path $targetDir 'local_radio.ini'
+    $logPath = Join-Path $targetDir 'local_radio.log'
+    $presyncLog = Join-Path $targetDir 'local_radio_presync.log'
+
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host '  GTA VI Local Radio - Diagnostics / Health Check' -ForegroundColor White
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host "  Runner folder:  $runnerDir"
+    Write-Host "  Target folder:  $targetDir"
+
+    if (Test-Path -LiteralPath $asiPath -PathType Leaf) {
+        $fi = Get-Item -LiteralPath $asiPath
+        $kb = [math]::Round($fi.Length / 1024, 1)
+        Write-Host ("  Plugin (.asi):  OK ({0} KB, updated {1})" -f $kb, $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) -ForegroundColor Green
+    } else {
+        Write-Host "  Plugin (.asi):  MISSING -> Run option [1] Install / Update" -ForegroundColor Red
+    }
+
+    $onedirExe = Join-Path $targetDir 'tools\yt-dlp\yt-dlp.exe'
+    $legacyExe = Join-Path $targetDir 'tools\yt-dlp.exe'
+    if (Test-Path -LiteralPath $onedirExe -PathType Leaf) {
+        Write-Host "  yt-dlp:         OK (fast one-folder build: $onedirExe)" -ForegroundColor Green
+    } elseif (Test-Path -LiteralPath $legacyExe -PathType Leaf) {
+        Write-Host "  yt-dlp:         LEGACY single-file build (run option [6] to upgrade for less lag)" -ForegroundColor Yellow
+    } else {
+        Write-Host "  yt-dlp:         NOT INSTALLED (streaming links except Plex require option [6])" -ForegroundColor Yellow
+    }
+
+    if (Test-Path -LiteralPath $iniPath -PathType Leaf) {
+        $iniLines = Get-Content -LiteralPath $iniPath -ErrorAction SilentlyContinue
+        $interesting = $iniLines | Where-Object { $_ -match '^\s*(wheel_order|show_hud|enabled|mode)\s*=' }
+        Write-Host "  local_radio.ini: OK" -ForegroundColor Green
+        foreach ($il in $interesting) {
+            Write-Host ("    {0}" -f $il.Trim()) -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Host "  local_radio.ini: Will be auto-created on first game launch" -ForegroundColor DarkGray
+    }
+
+    Write-Host ''
+    Write-Host '  Stations:' -ForegroundColor White
+    $audioExts = @('.mp3', '.flac', '.wav', '.ogg', '.oga', '.m4a', '.aac', '.wma', '.opus')
+    if (-not (Test-Path -LiteralPath $stationsDir -PathType Container)) {
+        Write-Host "    MISSING: $stationsDir" -ForegroundColor Red
+    } else {
+        $stDirs = @(Get-ChildItem -LiteralPath $stationsDir -Directory -ErrorAction SilentlyContinue)
+        if ($stDirs.Count -eq 0) {
+            Write-Host '    No station folders found. Use option [2] Add New Radio Station.' -ForegroundColor Yellow
+        }
+        foreach ($sd in $stDirs) {
+            $cacheDir = Join-Path $sd.FullName 'stream_cache'
+            $allAudio = @(Get-ChildItem -LiteralPath $sd.FullName -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $audioExts -contains $_.Extension.ToLowerInvariant() })
+            $cachedAudio = @(if (Test-Path -LiteralPath $cacheDir -PathType Container) {
+                Get-ChildItem -LiteralPath $cacheDir -File -ErrorAction SilentlyContinue |
+                    Where-Object { $audioExts -contains $_.Extension.ToLowerInvariant() }
+            })
+            $localAudioCount = $allAudio.Count - $cachedAudio.Count
+
+            $linksFile = Join-Path $sd.FullName 'links.txt'
+            $activeLinks = 0
+            $commentedLinks = 0
+            $badSpaceLines = 0
+            $likedMusicWarn = $false
+            if (Test-Path -LiteralPath $linksFile -PathType Leaf) {
+                foreach ($raw in (Get-Content -LiteralPath $linksFile -ErrorAction SilentlyContinue)) {
+                    $t = $raw.Trim()
+                    if ([string]::IsNullOrWhiteSpace($t)) { continue }
+                    if ($t.StartsWith('#') -or $t.StartsWith(';')) {
+                        if ($t -match 'https?://|spotify:|plex://') { $commentedLinks++ }
+                        continue
+                    }
+                    if ($t -match '\s') { $badSpaceLines++ }
+                    if ($t -match '[?&]list=LM(&|$)') { $likedMusicWarn = $true }
+                    if ($t -match '^(https?://|spotify:|plex://)') { $activeLinks++ }
+                }
+            }
+
+            Write-Host ("    - {0}: {1} local + {2} cached track(s), {3} active link(s)" -f $sd.Name, $localAudioCount, $cachedAudio.Count, $activeLinks) -ForegroundColor Cyan
+            if ((Test-Path -LiteralPath $linksFile -PathType Leaf) -and $activeLinks -eq 0 -and $commentedLinks -gt 0) {
+                Write-Host '      [WARN] links.txt has only commented (#) URLs - remove the leading # to enable!' -ForegroundColor Yellow
+            }
+            if ($badSpaceLines -gt 0) {
+                Write-Host "      [WARN] links.txt has $badSpaceLines line(s) with spaces - put ONE URL per line!" -ForegroundColor Yellow
+            }
+            if ($likedMusicWarn) {
+                Write-Host '      [WARN] YouTube Music Liked Music (list=LM) is private - copy songs into a Public/Unlisted playlist!' -ForegroundColor Yellow
+            }
+            if ($allAudio.Count -eq 0 -and $activeLinks -eq 0) {
+                Write-Host '      [INFO] Empty station (skipped in-game until you add music files or links.txt URLs).' -ForegroundColor DarkGray
+            }
+        }
+    }
+
+    Write-Host ''
+    $activeLog = if (Test-Path -LiteralPath $logPath -PathType Leaf) { $logPath }
+                 elseif (Test-Path -LiteralPath $presyncLog -PathType Leaf) { $presyncLog }
+                 else { $null }
+    if ($activeLog) {
+        Write-Host "  Recent log entries ($(Split-Path -Leaf $activeLog)):" -ForegroundColor White
+        $logLines = @(Get-Content -LiteralPath $activeLog -ErrorAction SilentlyContinue)
+        $warnLines = @($logLines | Where-Object { $_ -match 'fail|error|missing|skip|0 audio|abort|private|timeout|warn' })
+        if ($warnLines.Count -gt 0) {
+            Write-Host '    Warnings / Errors (last 8):' -ForegroundColor Yellow
+            $warnLines | Select-Object -Last 8 | ForEach-Object { Write-Host ("      {0}" -f $_) -ForegroundColor Yellow }
+        } else {
+            Write-Host '    No errors or warnings found in log!' -ForegroundColor Green
+        }
+        Write-Host '    Last 5 log lines:' -ForegroundColor DarkGray
+        $logLines | Select-Object -Last 5 | ForEach-Object { Write-Host ("      {0}" -f $_) -ForegroundColor DarkGray }
+    } else {
+        Write-Host '  Log file: Not created yet (launch GTA VI once or run Pre-Sync [5]).' -ForegroundColor DarkGray
+    }
+    Write-Host '============================================================' -ForegroundColor Cyan
+}
+
 function Do-PreSync {
     $runnerDir = Pick-RunnerFolder
     if (-not $runnerDir) { return }
@@ -616,11 +807,13 @@ try {
     Show-Header
     while ($true) {
         Write-Host '  [1] Install / Update Local Radio'
-        Write-Host '  [2] Open / Edit links.txt (add Spotify / Apple / YT / Deezer / Tidal / Qobuz / Plex links)'
-        Write-Host '  [3] Open Stations Folder (add local music files)'
-        Write-Host '  [4] Install / Update yt-dlp (fast one-folder build for streaming links)'
+        Write-Host '  [2] Add New Radio Station (create folder + links.txt)'
+        Write-Host '  [3] Open / Edit links.txt (Spotify / Apple / YT / Deezer / Tidal / Qobuz / Plex)'
+        Write-Host '  [4] Open Stations Folder (add local music files)'
         Write-Host '  [5] Pre-Sync links.txt now (download tracks before launching GTA VI)'
-        Write-Host '  [6] Uninstall Local Radio (keeps your music & links safe)'
+        Write-Host '  [6] Install / Update yt-dlp (fast one-folder build for streaming links)'
+        Write-Host '  [7] Diagnostics / Health Check (check setup, links.txt & logs)'
+        Write-Host '  [8] Uninstall Local Radio (keeps your music & links safe)'
         Write-Host '  [0] Exit'
         Write-Host ''
         $choice = Read-Host 'Choose an option [1]'
@@ -628,11 +821,13 @@ try {
 
         switch ($choice.Trim()) {
             '1' { Do-Install }
-            '2' { Do-OpenLinks }
-            '3' { Do-OpenStations }
-            '4' { Do-InstallYtDlp }
+            '2' { Do-AddStation }
+            '3' { Do-OpenLinks }
+            '4' { Do-OpenStations }
             '5' { Do-PreSync }
-            '6' { Do-Uninstall }
+            '6' { Do-InstallYtDlp }
+            '7' { Do-Diagnostics }
+            '8' { Do-Uninstall }
             '0' { exit 0 }
             default { Write-Host 'Invalid choice.' -ForegroundColor Red }
         }

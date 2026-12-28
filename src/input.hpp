@@ -58,6 +58,8 @@ private:
     bool using_gamepad_ = false;
     bool holding_volume_ = false;
     WORD last_pad_buttons_ = 0;
+    int active_pad_slot_ = -1;
+    ULONGLONG next_pad_probe_ms_ = 0;
 };
 
 int parse_vk_name(const std::string& name, int fallback_vk);

@@ -502,7 +502,11 @@ void StationManager::publish_now_playing(int idx) {
     auto& st = stations_[idx];
     if (st.order.empty()) {
         if (st.has_stream_links) {
-            engine::set_station_song(idx, "Syncing stream...", "Spotify / Apple / YT / Qobuz / Plex");
+            if (!st.sync_status_title.empty()) {
+                engine::set_station_song(idx, st.sync_status_title, st.sync_status_subtitle);
+            } else {
+                engine::set_station_song(idx, "Syncing stream...", "Spotify / Apple / YT / Qobuz / Plex");
+            }
         } else {
             engine::set_station_song(idx, st.name, "No Tracks");
         }
@@ -511,6 +515,92 @@ void StationManager::publish_now_playing(int idx) {
     size_t ti = st.order[st.order_pos];
     ensure_track_tags(st, ti);
     engine::set_station_song(idx, st.tracks[ti].tags.title, st.tracks[ti].tags.artist);
+}
+
+void StationManager::on_sync_status(int station_idx,
+                                    const std::string& title,
+                                    const std::string& subtitle) {
+    if (!running_.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (station_idx < 0 || station_idx >= static_cast<int>(stations_.size())) return;
+    auto& st = stations_[station_idx];
+    st.sync_status_title = title;
+    st.sync_status_subtitle = subtitle;
+    if (st.order.empty()) {
+        publish_now_playing(station_idx);
+        Logger::write("stream: [%d] '%s' wheel status -> '%s' (%s)",
+                      station_idx, st.name.c_str(), title.c_str(), subtitle.c_str());
+    }
+}
+
+void StationManager::request_prefetch_next(int station_idx) {
+    PrefetchJob job;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (station_idx < 0 || station_idx >= static_cast<int>(stations_.size())) return;
+        auto& st = stations_[station_idx];
+        if (st.order.size() < 2) return;
+        size_t next_pos = (st.order_pos + 1) % st.order.size();
+        size_t next_ti = st.order[next_pos];
+        if (next_ti >= st.tracks.size()) return;
+        ensure_track_tags(st, next_ti);
+        job.path = st.tracks[next_ti].path;
+        job.station_dir = st.dir;
+        job.has_replaygain = st.tracks[next_ti].tags.has_replaygain;
+        job.replaygain_db = st.tracks[next_ti].tags.replaygain_db;
+    }
+    if (job.path.empty()) return;
+    {
+        std::lock_guard<std::mutex> plk(prefetch_mu_);
+        if (prefetched_cover_.valid && paths_equal_ci(prefetched_cover_.path, job.path) &&
+            paths_equal_ci(prefetch_job_.path, job.path)) {
+            return;
+        }
+        job.seq = ++prefetch_seq_;
+        prefetch_job_ = std::move(job);
+    }
+    prefetch_cv_.notify_one();
+}
+
+void StationManager::prefetch_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    uint64_t last_seq = 0;
+    while (running_.load(std::memory_order_relaxed)) {
+        PrefetchJob job;
+        {
+            std::unique_lock<std::mutex> lk(prefetch_mu_);
+            prefetch_cv_.wait(lk, [&]() {
+                return !running_.load(std::memory_order_relaxed) || prefetch_job_.seq != last_seq;
+            });
+            if (!running_.load(std::memory_order_relaxed)) break;
+            job = prefetch_job_;
+            last_seq = job.seq;
+        }
+        if (job.path.empty()) continue;
+
+        if (cfg_.album_art && running_.load(std::memory_order_relaxed)) {
+            auto raw_cover = extract_track_cover_bytes(job.path, job.station_dir);
+            std::vector<uint8_t> px;
+            uint64_t cov_hash = 0;
+            if (!raw_cover.empty()) {
+                px = decode_image_to_256(raw_cover.data(), raw_cover.size());
+                if (px.size() == kIconBytes) {
+                    cov_hash = hash_icon_pixels(px);
+                } else {
+                    px.clear();
+                }
+            }
+            std::lock_guard<std::mutex> lk(prefetch_mu_);
+            prefetched_cover_.path = job.path;
+            prefetched_cover_.hash = cov_hash;
+            prefetched_cover_.rgba = std::move(px);
+            prefetched_cover_.valid = true;
+        }
+
+        if (cfg_.normalize_lufs && running_.load(std::memory_order_relaxed)) {
+            (void)loudness_.get_track_gain(job.path, job.has_replaygain, job.replaygain_db, cfg_.target_lufs);
+        }
+    }
 }
 
 void StationManager::on_track_ready(int station_idx, const std::filesystem::path& path) {
@@ -535,6 +625,8 @@ void StationManager::on_track_ready(int station_idx, const std::filesystem::path
         TrackItem item;
         item.path = norm_path;
         st.tracks.push_back(std::move(item));
+        st.sync_status_title.clear();
+        st.sync_status_subtitle.clear();
 
         if (was_empty) {
             st.order.push_back(new_track_idx);
@@ -592,9 +684,10 @@ void StationManager::start(uintptr_t game_image) {
     }
 
     if (cfg_.streaming.enabled) {
-        sabrina_sync_.configure(cfg_.streaming, [this](int idx, const std::filesystem::path& p) {
-            on_track_ready(idx, p);
-        });
+        sabrina_sync_.configure(
+            cfg_.streaming,
+            [this](int idx, const std::filesystem::path& p) { on_track_ready(idx, p); },
+            [this](int idx, const std::string& t, const std::string& s) { on_sync_status(idx, t, s); });
         sabrina_sync_.set_stations(std::move(sync_stations));
         if (sabrina_sync_.start()) {
             Logger::write("stream: SabrinaSync started (mode=%s, backend=%s, format=%s, quality=%d)",
@@ -606,6 +699,7 @@ void StationManager::start(uintptr_t game_image) {
     }
 
     if (cfg_.show_hud) hud_.start();
+    prefetch_thread_ = std::thread([this]() { prefetch_loop(); });
     decoder_thread_ = std::thread([this]() { decoder_loop(); });
     control_thread_ = std::thread([this]() { control_loop(); });
 }
@@ -613,10 +707,12 @@ void StationManager::start(uintptr_t game_image) {
 void StationManager::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
+    prefetch_cv_.notify_all();
     sabrina_sync_.stop();
     hud_.stop();
     if (control_thread_.joinable()) control_thread_.join();
     if (decoder_thread_.joinable()) decoder_thread_.join();
+    if (prefetch_thread_.joinable()) prefetch_thread_.join();
     engine::set_active_audio_station(-1, 0.0f);
     std::lock_guard<std::mutex> lk(mu_);
     save_state();
@@ -626,6 +722,7 @@ void StationManager::stop() {
 int StationManager::presync_now() {
     ensure_default_files();
     load_config();
+    loudness_.load(base_dir_ / "loudness_cache.tsv");
 
     if (!cfg_.streaming.enabled) {
         std::printf("[Pre-Sync] Streaming is disabled in local_radio.ini (streaming.enabled = false).\n");
@@ -682,18 +779,32 @@ int StationManager::presync_now() {
     station_names->reserve(sync_stations.size());
     for (const auto& ss : sync_stations) station_names->push_back(ss.name);
 
-    sabrina_sync_.configure(cfg_.streaming, [station_names](int idx, const std::filesystem::path& p) {
-        const char* sname = (idx >= 0 && idx < static_cast<int>(station_names->size()))
-            ? (*station_names)[static_cast<size_t>(idx)].c_str()
-            : "Station";
-        std::printf("  [OK] [%s] %s\n", sname, wide_to_utf8(p.filename().wstring()).c_str());
-        std::fflush(stdout);
-    });
+    sabrina_sync_.configure(
+        cfg_.streaming,
+        [this, station_names](int idx, const std::filesystem::path& p) {
+            const char* sname = (idx >= 0 && idx < static_cast<int>(station_names->size()))
+                ? (*station_names)[static_cast<size_t>(idx)].c_str()
+                : "Station";
+            std::printf("  [OK] [%s] %s\n", sname, wide_to_utf8(p.filename().wstring()).c_str());
+            std::fflush(stdout);
+            if (cfg_.normalize_lufs) {
+                auto tags = read_track_tags(p, sname);
+                (void)loudness_.get_track_gain(p, tags.has_replaygain, tags.replaygain_db, cfg_.target_lufs);
+            }
+        },
+        [station_names](int idx, const std::string& title, const std::string& sub) {
+            const char* sname = (idx >= 0 && idx < static_cast<int>(station_names->size()))
+                ? (*station_names)[static_cast<size_t>(idx)].c_str()
+                : "Station";
+            std::printf("  [!] [%s] %s (%s)\n", sname, title.c_str(), sub.c_str());
+            std::fflush(stdout);
+        });
     sabrina_sync_.set_stations(std::move(sync_stations));
 
     std::atomic<bool> run_flag{true};
     int count = sabrina_sync_.sync_once(run_flag);
-    std::printf("[Pre-Sync] Done! Downloaded %d new track(s). Cached tracks will load instantly in-game.\n", count);
+    loudness_.save();
+    std::printf("[Pre-Sync] Done! Downloaded %d new track(s). Cached tracks & loudness data will load instantly in-game.\n", count);
     std::fflush(stdout);
     return count;
 }
@@ -741,6 +852,8 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
             for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
                 const bool was_empty = stations_[i].order.empty();
                 stations_[i].has_stream_links = cfg_.streaming.enabled && station_has_stream_links(stations_[i].dir);
+                stations_[i].sync_status_title.clear();
+                stations_[i].sync_status_subtitle.clear();
                 auto st_ini = parse_ini(stations_[i].dir / "station.ini");
                 stations_[i].radio_clock = stations_[i].has_stream_links ? false : cfg_.radio_clock;
                 if (st_ini.find("radio_clock") != st_ini.end()) {
@@ -961,6 +1074,8 @@ void StationManager::decoder_loop() {
     size_t open_track = SIZE_MAX;
     float track_gain = 1.0f;
     size_t frames_decoded_this_track = 0;
+    constexpr size_t kTrackFadeInFrames = 576; // ~12 ms smooth fade-in on every track start
+    size_t track_fade_in_rem = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
         int cur_station = -1;
@@ -1034,19 +1149,30 @@ void StationManager::decoder_loop() {
                 }
             }
 
-            // Update the station's wheel tile IMMEDIATELY (before any slow first-play LUFS scan)
+            // Update the station's wheel tile IMMEDIATELY (using background-prefetched cover if ready)
             // and re-verify under lock that this station & track are still active so a fast skip,
             // station switch, or radio-OFF revert can never be overwritten by a stale decode.
             if (cfg_.album_art) {
-                auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
                 std::vector<uint8_t> px;
                 uint64_t cov_hash = 0;
-                if (!raw_cover.empty()) {
-                    px = decode_image_to_256(raw_cover.data(), raw_cover.size());
-                    if (px.size() == kIconBytes) {
-                        cov_hash = hash_icon_pixels(px);
-                    } else {
-                        px.clear();
+                bool cover_hit = false;
+                {
+                    std::lock_guard<std::mutex> plk(prefetch_mu_);
+                    if (prefetched_cover_.valid && paths_equal_ci(prefetched_cover_.path, track_path)) {
+                        px = prefetched_cover_.rgba;
+                        cov_hash = prefetched_cover_.hash;
+                        cover_hit = true;
+                    }
+                }
+                if (!cover_hit) {
+                    auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
+                    if (!raw_cover.empty()) {
+                        px = decode_image_to_256(raw_cover.data(), raw_cover.size());
+                        if (px.size() == kIconBytes) {
+                            cov_hash = hash_icon_pixels(px);
+                        } else {
+                            px.clear();
+                        }
                     }
                 }
                 bool still_current = false;
@@ -1067,10 +1193,11 @@ void StationManager::decoder_loop() {
                     }
                 }
                 if (still_current) {
-                    Logger::write("radio: [%d] '%s' playing '%s' (cover %016llX)",
+                    Logger::write("radio: [%d] '%s' playing '%s' (cover %016llX%s)",
                                   cur_station, st_name.c_str(),
                                   wide_to_utf8(track_path.filename().wstring()).c_str(),
-                                  static_cast<unsigned long long>(cov_hash));
+                                  static_cast<unsigned long long>(cov_hash),
+                                  cover_hit ? ", prefetched" : "");
                 } else {
                     dec.close();
                     open_track = SIZE_MAX;
@@ -1096,6 +1223,10 @@ void StationManager::decoder_loop() {
             if (want_seek && seek_sec > 0.5) {
                 dec.seek_seconds(seek_sec);
             }
+            track_fade_in_rem = kTrackFadeInFrames;
+
+            // Warm cover art + LUFS for the upcoming track while this one plays
+            request_prefetch_next(cur_station);
         }
 
         // Throttle producer when ring buffer is >= 75% full (~512 ms buffered)
@@ -1128,6 +1259,16 @@ void StationManager::decoder_loop() {
         frames_decoded_this_track += got;
 
         limiter.process(chunk.data(), got, track_gain);
+        if (track_fade_in_rem > 0) {
+            const size_t n_fade = std::min(got, track_fade_in_rem);
+            for (size_t i = 0; i < n_fade; ++i) {
+                const float env = static_cast<float>(kTrackFadeInFrames - track_fade_in_rem + 1) /
+                                  static_cast<float>(kTrackFadeInFrames);
+                chunk[i * 2 + 0] *= env;
+                chunk[i * 2 + 1] *= env;
+                --track_fade_in_rem;
+            }
+        }
 
         // Push all decoded frames into lock-free ring buffer (bail early if command changed)
         size_t pushed = 0;

@@ -72,22 +72,37 @@ void test_ring_buffer() {
     lr::StereoRingBuffer<4096> rb;
     std::vector<float> in(2048 * 2);
     for (size_t i = 0; i < 2048; ++i) {
-        in[i * 2 + 0] = static_cast<float>(i) * 0.001f;
-        in[i * 2 + 1] = -static_cast<float>(i) * 0.001f;
+        in[i * 2 + 0] = 1.0f;
+        in[i * 2 + 1] = -1.0f;
     }
     assert(rb.push(in.data(), 2048) == 2048);
     assert(rb.available() == 2048);
 
+    // Block 0 (frames 0..255): smooth 12ms fade-in (576 frames) starts near 0 -> no click!
     float l[256], r[256], m[256];
     assert(rb.pop_planar(l, r, m, 256, 1.0f));
-    assert(std::fabs(l[10] - 0.01f) < 1e-6f);
-    assert(std::fabs(r[10] + 0.01f) < 1e-6f);
+    assert(l[0] > 0.0f && l[0] < 0.01f);
+    assert(l[255] > l[0] && l[255] < 0.55f);
     assert(std::fabs(m[10]) < 1e-6f);
 
+    // Block 1 (256..511) + Block 2 (512..767): finishes fade-in and reaches exact steady-state 1.0f / -1.0f
+    assert(rb.pop_planar(l, r, m, 256, 1.0f));
+    assert(rb.pop_planar(l, r, m, 256, 1.0f));
+    assert(std::fabs(l[200] - 1.0f) < 1e-6f);
+    assert(std::fabs(r[200] + 1.0f) < 1e-6f);
+    assert(std::fabs(m[200]) < 1e-6f);
+
+    // Flush mid-signal: smoothly fades from last_out (1.0 / -1.0) down to 0.0 over 256 frames (no pop!)
     rb.request_flush();
     assert(!rb.pop_planar(l, r, m, 256, 1.0f));
-    assert(l[0] == 0.0f && r[0] == 0.0f);
-    std::printf("[PASS] StereoRingBuffer\n");
+    assert(l[0] > 0.98f && l[0] < 1.0f);
+    assert(l[127] > 0.45f && l[127] < 0.55f);
+    assert(std::fabs(l[255]) < 1e-6f && std::fabs(r[255]) < 1e-6f);
+
+    // Subsequent block after fade-out is pure silence
+    assert(!rb.pop_planar(l, r, m, 256, 1.0f));
+    assert(l[0] == 0.0f && r[0] == 0.0f && l[255] == 0.0f);
+    std::printf("[PASS] StereoRingBuffer (click-free fade-in & fade-out ramp)\n");
 }
 
 void test_audio_decoder_and_loudness() {
@@ -2428,6 +2443,69 @@ void test_defragment_fmp4() {
     std::printf("[PASS] DASH fMP4 (ftypdash -> standard M4A) lossless defragmenter\n");
 }
 
+void test_sync_wheel_error_status() {
+    // 1. Unit tests for concise wheel error classification
+    auto e_yt = lr::format_sync_error_for_wheel("", true, false);
+    assert(e_yt.title == "yt-dlp.exe missing");
+    assert(e_yt.subtitle.find("Install-Local-Radio.cmd") != std::string::npos);
+
+    auto e_priv = lr::format_sync_error_for_wheel("Tidal embed page missing tidalMediaSessionMetadata (playlist may be private)", false, false);
+    assert(e_priv.title == "Playlist private or invalid");
+
+    auto e_plex = lr::format_sync_error_for_wheel("plex: HTTP 401 unauthorized (check plex_token)", false, false);
+    assert(e_plex.title == "Playlist private or invalid" || e_plex.title == "Plex server unreachable");
+
+    auto e_plex2 = lr::format_sync_error_for_wheel("plex: server connection refused", false, false);
+    assert(e_plex2.title == "Plex server unreachable");
+
+    auto e_dl = lr::format_sync_error_for_wheel("yt-dlp exited with code 1", false, true);
+    assert(e_dl.title == "Audio download failed");
+
+    // 2. End-to-end SabrinaSync status callback when yt-dlp is missing in direct mode
+    auto tmp_dir = std::filesystem::temp_directory_path() / "lr_test_wheel_status";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    auto st_dir = tmp_dir / "stations" / "Broken Radio";
+    std::filesystem::create_directories(st_dir, ec);
+    {
+        std::ofstream f(st_dir / "links.txt", std::ios::trunc);
+        f << "https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM\n";
+    }
+
+    lr::SyncConfig cfg;
+    cfg.enabled = true;
+    cfg.mode = "direct";
+    cfg.mod_dir = tmp_dir;
+    cfg.ytdlp_path = (tmp_dir / "nonexistent_ytdlp.exe").string();
+
+    std::string got_title, got_sub;
+    int got_idx = -1;
+    lr::SabrinaSync sync;
+    sync.configure(
+        cfg,
+        [](int, const std::filesystem::path&) {},
+        [&](int idx, const std::string& t, const std::string& s) {
+            got_idx = idx;
+            got_title = t;
+            got_sub = s;
+        });
+    sync.set_stations({ lr::SyncStation{ 3, st_dir, "Broken Radio" } });
+
+    std::atomic<bool> run{true};
+    int dl = sync.sync_once(run);
+    assert(dl == 0);
+    // Note: if system PATH happens to have yt-dlp.exe it could still fail resolve or succeed;
+    // only assert missing-ytdlp when no yt-dlp exists on PATH, otherwise assert status_cb fired if dl==0.
+    if (lr::find_ytdlp_executable(cfg.ytdlp_path, cfg.mod_dir).empty()) {
+        assert(got_idx == 3);
+        assert(got_title == "yt-dlp.exe missing");
+        assert(!got_sub.empty());
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("[PASS] Actionable sync error wheel status & callback\n");
+}
+
 // Self-mocking PE helper mode so tests exercise real CreateProcessW(ytdlp_exe, ...) without cmd.exe
 int maybe_run_mock_ytdlp(int argc, char** argv) {
     if (argc < 2) return -1;
@@ -2511,6 +2589,7 @@ int main(int argc, char** argv) {
     test_plex_direct_sync_without_ytdlp();
     test_wheel_ordering();
     test_defragment_fmp4();
+    test_sync_wheel_error_status();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }

@@ -433,6 +433,7 @@ void SoftLimiter::process(float* interleaved_stereo, size_t frames, float pre_ga
 }
 
 void LoudnessCache::load(const std::filesystem::path& cache_file) {
+    std::lock_guard<std::mutex> lk(mu_);
     file_ = cache_file;
     lufs_by_key_.clear();
     std::ifstream f(file_);
@@ -450,13 +451,21 @@ void LoudnessCache::load(const std::filesystem::path& cache_file) {
 }
 
 void LoudnessCache::save() {
-    if (!dirty_ || file_.empty()) return;
-    std::ofstream f(file_, std::ios::trunc);
+    std::filesystem::path out_file;
+    std::vector<std::pair<std::string, float>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!dirty_ || file_.empty()) return;
+        out_file = file_;
+        snapshot.reserve(lufs_by_key_.size());
+        for (const auto& kv : lufs_by_key_) snapshot.push_back(kv);
+        dirty_ = false;
+    }
+    std::ofstream f(out_file, std::ios::trunc);
     if (!f) return;
-    for (const auto& kv : lufs_by_key_) {
+    for (const auto& kv : snapshot) {
         f << kv.first << '\t' << kv.second << '\n';
     }
-    dirty_ = false;
 }
 
 float LoudnessCache::get_track_gain(const std::filesystem::path& path,
@@ -474,12 +483,19 @@ float LoudnessCache::get_track_gain(const std::filesystem::path& path,
     auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
     std::string key = wide_to_utf8(path.wstring()) + "|" + std::to_string(sz) + "|" + std::to_string(mt);
 
-    auto it = lufs_by_key_.find(key);
     float measured_lufs = 0.0f;
-    if (it != lufs_by_key_.end()) {
-        measured_lufs = it->second;
-    } else {
-        // Fast 3-window loudness probe (~15s total decoded at 20%, 50%, 80% of track) -> takes ~5 ms!
+    bool cache_hit = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = lufs_by_key_.find(key);
+        if (it != lufs_by_key_.end()) {
+            measured_lufs = it->second;
+            cache_hit = true;
+        }
+    }
+
+    if (!cache_hit) {
+        // Fast 3-window loudness probe (~12s total decoded at 20%, 50%, 78% of track) without holding lock
         AudioDecoder dec;
         if (!dec.open(path)) return 1.0f;
         double dur = dec.duration_seconds();
@@ -516,6 +532,7 @@ float LoudnessCache::get_track_gain(const std::filesystem::path& path,
         measured_lufs = static_cast<float>(-0.691 + 10.0 * std::log10(mean_sq));
         if (!std::isfinite(measured_lufs) || measured_lufs < -50.0f || measured_lufs > 0.0f) return 1.0f;
 
+        std::lock_guard<std::mutex> lk(mu_);
         lufs_by_key_[key] = measured_lufs;
         dirty_ = true;
     }

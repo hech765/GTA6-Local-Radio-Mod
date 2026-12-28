@@ -121,18 +121,32 @@ ControlAction InputPoller::poll() {
             WORD merged = 0;
             bool any_next = false, any_prev = false, any_pause = false;
             bool any_vup = false, any_vdown = false;
-            for (DWORD i = 0; i < 4; ++i) {
+            auto read_slot = [&](DWORD idx) -> bool {
                 XINPUT_STATE st{};
-                if (xi(i, &st) == ERROR_SUCCESS) {
-                    WORD b = st.Gamepad.wButtons;
-                    merged |= b;
-                    // Hold D-pad Left (radio wheel) + B (next), X (prev), Y (vol+), LS (vol-), RS (pause)
-                    if (b & XINPUT_GAMEPAD_DPAD_LEFT) {
-                        if (b & XINPUT_GAMEPAD_B) any_next = true;
-                        if (b & XINPUT_GAMEPAD_X) any_prev = true;
-                        if (b & XINPUT_GAMEPAD_RIGHT_THUMB) any_pause = true;
-                        if (b & XINPUT_GAMEPAD_Y) any_vup = true;
-                        if (b & XINPUT_GAMEPAD_LEFT_THUMB) any_vdown = true;
+                if (xi(idx, &st) != ERROR_SUCCESS) return false;
+                WORD b = st.Gamepad.wButtons;
+                merged |= b;
+                // Hold D-pad Left (radio wheel) + B (next), X (prev), Y (vol+), LS (vol-), RS (pause)
+                if (b & XINPUT_GAMEPAD_DPAD_LEFT) {
+                    if (b & XINPUT_GAMEPAD_B) any_next = true;
+                    if (b & XINPUT_GAMEPAD_X) any_prev = true;
+                    if (b & XINPUT_GAMEPAD_RIGHT_THUMB) any_pause = true;
+                    if (b & XINPUT_GAMEPAD_Y) any_vup = true;
+                    if (b & XINPUT_GAMEPAD_LEFT_THUMB) any_vdown = true;
+                }
+                return true;
+            };
+            if (active_pad_slot_ >= 0) {
+                if (!read_slot(static_cast<DWORD>(active_pad_slot_))) {
+                    active_pad_slot_ = -1;
+                    next_pad_probe_ms_ = now + 2000;
+                }
+            } else if (now >= next_pad_probe_ms_) {
+                next_pad_probe_ms_ = now + 2000;
+                for (DWORD i = 0; i < 4; ++i) {
+                    if (read_slot(i)) {
+                        active_pad_slot_ = static_cast<int>(i);
+                        break;
                     }
                 }
             }

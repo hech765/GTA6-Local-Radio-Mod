@@ -123,11 +123,32 @@ BOOL CALLBACK enum_game_win_proc(HWND hwnd, LPARAM lparam) {
     return TRUE;
 }
 
-HWND find_game_window() {
+bool is_valid_game_window(HWND hwnd, DWORD my_pid) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != my_pid) return false;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return false;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return false;
+    return (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 200;
+}
+
+HWND find_game_window(HWND& cached, DWORD my_pid) {
+    HWND fg = GetForegroundWindow();
+    if (is_valid_game_window(fg, my_pid)) {
+        cached = fg;
+        return fg;
+    }
+    if (cached && IsWindow(cached) && is_valid_game_window(cached, my_pid)) {
+        return cached;
+    }
     FindWinCtx ctx{};
-    ctx.pid = GetCurrentProcessId();
+    ctx.pid = my_pid;
     EnumWindows(enum_game_win_proc, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.best;
+    cached = ctx.best;
+    return cached;
 }
 
 void add_rounded_rect(GraphicsPath& path, float x, float y, float w, float h, float r) {
@@ -615,7 +636,8 @@ bool draw_via_vise_bridge(const ViseUiBridge* b) {
         b->get_viewport_size(b->ctx, &vw, &vh);
     }
     if (vw < 320.0f || vh < 200.0f) {
-        HWND game_hwnd = find_game_window();
+        static HWND s_vise_game_hwnd = nullptr;
+        HWND game_hwnd = find_game_window(s_vise_game_hwnd, GetCurrentProcessId());
         if (!game_hwnd) return false;
         RECT rc{};
         if (!GetClientRect(game_hwnd, &rc)) return false;
@@ -791,6 +813,8 @@ void HudOverlay::ui_thread_main() {
         return;
     }
 
+    const DWORD my_pid = GetCurrentProcessId();
+    HWND cached_game_hwnd = nullptr;
     RenderSurface surf;
     bool shown = false;
     float alpha = 0.0f;
@@ -842,9 +866,20 @@ void HudOverlay::ui_thread_main() {
         bool vise_active = (g_vise_bridge.load(std::memory_order_acquire) != nullptr) &&
                            (last_vise != 0) && ((now - last_vise) < 450);
 
-        HWND game_hwnd = find_game_window();
-        bool focused = (game_hwnd != nullptr) && (GetForegroundWindow() == game_hwnd);
         bool toast_active = (now < toast_until_ms) && s.custom_active;
+        if ((!s.enabled || vise_active || (!s.wheel_open && !toast_active)) && alpha <= 0.005f) {
+            if (shown) {
+                ShowWindow(hwnd, SW_HIDE);
+                shown = false;
+                last_rendered_alpha = -1.0f;
+            }
+            WaitForSingleObject(wake_event_, 250);
+            last_tick_ms = GetTickCount64();
+            continue;
+        }
+
+        HWND game_hwnd = find_game_window(cached_game_hwnd, my_pid);
+        bool focused = (game_hwnd != nullptr) && (GetForegroundWindow() == game_hwnd);
         bool want_visible = !vise_active && s.enabled && focused && (s.wheel_open || toast_active);
 
         // Smooth fade in (130 ms) / fade out (180 ms)

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -59,6 +60,7 @@ public:
                          float target_lufs);
 
 private:
+    mutable std::mutex mu_;
     std::filesystem::path file_;
     std::unordered_map<std::string, float> lufs_by_key_;
     bool dirty_ = false;
