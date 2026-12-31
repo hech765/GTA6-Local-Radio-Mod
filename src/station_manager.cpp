@@ -187,6 +187,7 @@ void StationManager::ensure_default_files() {
               << "vol_up_key = =\n"
               << "vol_down_key = -\n"
               << "rescan_key = F9\n"
+              << "phone_music_key = F8\n"
               << "controller_wheel_skip = true\n\n"
               << "[streaming]\n"
               << "# Sync Spotify, Apple Music, YouTube Music, YouTube, Deezer, Tidal, Qobuz, and Plex links\n"
@@ -264,6 +265,7 @@ void StationManager::load_config() {
     cfg_.keys.vol_up_vk = parse_vk_name(parse_str(ini, "controls.vol_up_key", "="), VK_OEM_PLUS);
     cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
     cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
+    cfg_.phone_music_vk = parse_vk_name(parse_str(ini, "controls.phone_music_key", "F8"), VK_F8);
     cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", true);
 
     cfg_.streaming.enabled = parse_bool(ini, "streaming.enabled", true);
@@ -489,7 +491,39 @@ std::vector<engine::StationInit> StationManager::initialize() {
         persist_session_id(base_dir_ / "local_radio.ini", cfg_.streaming.session_id, any_stream_station);
     }
 
+    // Built-in "Music from Phone..." station (continues playback seamlessly from in-game phone Music app)
+    phone_music_.initialize(base_dir_, cfg_.streaming.ytdlp_path, &loudness_,
+                            cfg_.normalize_lufs, cfg_.target_lufs,
+                            [this]() { on_phone_music_changed(); });
+    phone_station_idx_ = -1;
+    if (static_cast<int>(stations_.size()) < kMaxStations) {
+        StationData pst;
+        pst.dir = phone_music_.cache_dir();
+        pst.id = "__phone_music__";
+        pst.name = "Music from Phone...";
+        pst.shuffle = false;
+        pst.radio_clock = false;
+        pst.volume = 1.0f;
+        pst.is_phone_station = true;
+        pst.last_clock_update = now;
+
+        int pidx = static_cast<int>(stations_.size());
+        phone_station_idx_ = pidx;
+
+        engine::StationInit pinit;
+        pinit.id = pst.id;
+        pinit.display_name = pst.name;
+        pinit.icon_rgba = generate_headphone_icon_256();
+
+        Logger::write("station[%d]: '%s' (built-in phone music handoff)", pidx, pst.name.c_str());
+        stations_.push_back(std::move(pst));
+        init_list.push_back(std::move(pinit));
+    }
+
     load_state();
+    if (phone_station_idx_ >= 0) {
+        sync_phone_station_locked(false);
+    }
     if (stations_.empty()) {
         Logger::write("station: no stations with audio files or links.txt found in '%s'",
                       wide_to_utf8(cfg_.stations_dir.wstring()).c_str());
@@ -500,6 +534,16 @@ std::vector<engine::StationInit> StationManager::initialize() {
 void StationManager::publish_now_playing(int idx) {
     if (idx < 0 || idx >= static_cast<int>(stations_.size())) return;
     auto& st = stations_[idx];
+    if (st.is_phone_station) {
+        auto np = phone_music_.now_playing();
+        if (np.has_track) {
+            std::string sub = !np.status_note.empty() ? np.status_note : np.track.artist;
+            engine::set_station_song(idx, np.track.title, sub.empty() ? "Music from Phone" : sub);
+        } else {
+            engine::set_station_song(idx, "Music from Phone", "Open Phone -> Music (F8)");
+        }
+        return;
+    }
     if (st.order.empty()) {
         if (st.has_stream_links) {
             if (!st.sync_status_title.empty()) {
@@ -515,6 +559,68 @@ void StationManager::publish_now_playing(int idx) {
     size_t ti = st.order[st.order_pos];
     ensure_track_tags(st, ti);
     engine::set_station_song(idx, st.tracks[ti].tags.title, st.tracks[ti].tags.artist);
+}
+
+void StationManager::sync_phone_station_locked(bool force_reload) {
+    if (phone_station_idx_ < 0 || phone_station_idx_ >= static_cast<int>(stations_.size())) return;
+    auto& st = stations_[phone_station_idx_];
+    auto np = phone_music_.now_playing();
+
+    st.volume = np.volume;
+    const bool was_paused = st.paused;
+    st.paused = (!np.playing || np.paused);
+
+    bool track_changed = false;
+    if (np.has_track && !np.cached_path.empty()) {
+        bool same_file = (!st.tracks.empty() && paths_equal_ci(st.tracks[0].path, np.cached_path));
+        if (!same_file || last_phone_vid_ != np.track.video_id) {
+            st.tracks.clear();
+            TrackItem item;
+            item.path = np.cached_path;
+            item.tags.title = np.track.title;
+            item.tags.artist = np.track.artist;
+            item.tags_loaded = true;
+            item.duration_sec = np.duration_sec;
+            st.tracks.push_back(std::move(item));
+            st.order = { 0 };
+            st.order_pos = 0;
+            last_phone_vid_ = np.track.video_id;
+            track_changed = true;
+        }
+        st.elapsed_sec = np.elapsed_sec;
+    } else {
+        if (!st.tracks.empty()) {
+            st.tracks.clear();
+            st.order.clear();
+            st.order_pos = 0;
+            last_phone_vid_.clear();
+            track_changed = true;
+        }
+        st.elapsed_sec = 0.0;
+    }
+
+    publish_now_playing(phone_station_idx_);
+
+    if (active_idx_ == phone_station_idx_) {
+        engine::set_active_audio_station(phone_station_idx_, cfg_.master_volume * st.volume);
+        if (st.paused) {
+            ring_.request_flush();
+        } else if (track_changed || force_reload || was_paused) {
+            need_seek_ = (st.elapsed_sec > 0.5);
+            seek_target_sec_ = st.elapsed_sec;
+            ring_.request_flush();
+            ++command_gen_;
+        }
+    }
+}
+
+void StationManager::on_phone_music_changed() {
+    if (!running_.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sync_phone_station_locked(false);
+    }
+    cv_.notify_all();
 }
 
 void StationManager::on_sync_status(int station_idx,
@@ -699,6 +805,8 @@ void StationManager::start(uintptr_t game_image) {
     }
 
     if (cfg_.show_hud) hud_.start();
+    phone_music_.start();
+    phone_ui_.start(&phone_music_, cfg_.phone_music_vk);
     prefetch_thread_ = std::thread([this]() { prefetch_loop(); });
     decoder_thread_ = std::thread([this]() { decoder_loop(); });
     control_thread_ = std::thread([this]() { control_loop(); });
@@ -708,6 +816,8 @@ void StationManager::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
     prefetch_cv_.notify_all();
+    phone_ui_.stop();
+    phone_music_.stop();
     sabrina_sync_.stop();
     hud_.stop();
     if (control_thread_.joinable()) control_thread_.join();
@@ -823,15 +933,31 @@ void StationManager::switch_to_station(int idx) {
     active_idx_ = idx;
     ring_.request_flush();
 
+    if (prev_idx == phone_station_idx_ && idx != phone_station_idx_) {
+        bool in_veh = engine::is_player_in_vehicle(game_image_);
+        bool hp = engine::are_headphones_equipped(game_image_);
+        // Only keep playing on foot when stepping OUT of a car while wearing headphones.
+        // Turning the radio OFF or switching to another station (in car OR on foot headphones)
+        // always pauses the Music app track cleanly with zero overlap.
+        bool exited_car_with_hp = (was_in_veh_ && !in_veh && idx < 0 && hp);
+        phone_music_.set_car_handoff(false, !exited_car_with_hp);
+    }
+
     if (idx >= 0 && idx < static_cast<int>(stations_.size())) {
         auto& st = stations_[idx];
-        advance_radio_clock(st, now);
-        need_seek_ = true;
-        seek_target_sec_ = st.elapsed_sec;
-        ++command_gen_;
-        engine::set_active_audio_station(idx, cfg_.master_volume * st.volume);
-        publish_now_playing(idx);
-        Logger::write("radio: tuned to [%d] '%s'", idx, st.name.c_str());
+        if (idx == phone_station_idx_) {
+            phone_music_.set_car_handoff(true, false);
+            sync_phone_station_locked(true);
+            Logger::write("radio: tuned to [%d] '%s' (phone handoff active)", idx, st.name.c_str());
+        } else {
+            advance_radio_clock(st, now);
+            need_seek_ = true;
+            seek_target_sec_ = st.elapsed_sec;
+            ++command_gen_;
+            engine::set_active_audio_station(idx, cfg_.master_volume * st.volume);
+            publish_now_playing(idx);
+            Logger::write("radio: tuned to [%d] '%s'", idx, st.name.c_str());
+        }
     } else {
         ++command_gen_;
         engine::set_active_audio_station(-1, 0.0f);
@@ -850,6 +976,7 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
+                if (stations_[i].is_phone_station) continue;
                 const bool was_empty = stations_[i].order.empty();
                 stations_[i].has_stream_links = cfg_.streaming.enabled && station_has_stream_links(stations_[i].dir);
                 stations_[i].sync_status_title.clear();
@@ -880,24 +1007,47 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
         return;
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
+    int phone_action = 0; // 1=vol, 2=next, 3=prev, 4=pause
+    float phone_vol_delta = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
 
-    // Volume works both while actively playing AND while hovering any custom station on the wheel
-    if (act == ControlAction::VolUp || act == ControlAction::VolDown) {
-        int vol_idx = (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size()))
-            ? active_idx_
-            : ((tuned_idx >= 0 && tuned_idx < static_cast<int>(stations_.size())) ? tuned_idx : -1);
-        if (vol_idx < 0) return;
-        auto& vst = stations_[vol_idx];
-        float delta = (act == ControlAction::VolUp) ? 0.05f : -0.05f;
-        vst.volume = std::clamp(std::round((vst.volume + delta) * 20.0f) / 20.0f, 0.0f, 2.0f);
-        if (vol_idx == active_idx_) {
-            engine::set_active_audio_station(active_idx_, cfg_.master_volume * vst.volume);
+        // Volume works both while actively playing AND while hovering any custom station on the wheel
+        if (act == ControlAction::VolUp || act == ControlAction::VolDown) {
+            int vol_idx = (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size()))
+                ? active_idx_
+                : ((tuned_idx >= 0 && tuned_idx < static_cast<int>(stations_.size())) ? tuned_idx : -1);
+            if (vol_idx < 0) return;
+            float delta = (act == ControlAction::VolUp) ? 0.05f : -0.05f;
+            if (vol_idx == phone_station_idx_) {
+                phone_action = 1;
+                phone_vol_delta = delta;
+            } else {
+                auto& vst = stations_[vol_idx];
+                vst.volume = std::clamp(std::round((vst.volume + delta) * 20.0f) / 20.0f, 0.0f, 2.0f);
+                if (vol_idx == active_idx_) {
+                    engine::set_active_audio_station(active_idx_, cfg_.master_volume * vst.volume);
+                }
+                out_bump_toast = true;
+                return;
+            }
+        } else if (active_idx_ == phone_station_idx_) {
+            if (act == ControlAction::NextTrack) phone_action = 2;
+            else if (act == ControlAction::PrevTrack) phone_action = 3;
+            else if (act == ControlAction::PlayPause) phone_action = 4;
+            else return;
         }
-        out_bump_toast = true;
+    }
+
+    if (phone_action != 0) {
+        if (phone_action == 1) { phone_music_.adjust_volume(phone_vol_delta); out_bump_toast = true; }
+        else if (phone_action == 2) phone_music_.next_track();
+        else if (phone_action == 3) phone_music_.prev_track();
+        else if (phone_action == 4) { phone_music_.toggle_pause(); out_bump_toast = true; }
         return;
     }
 
+    std::lock_guard<std::mutex> lk(mu_);
     if (active_idx_ < 0 || active_idx_ >= static_cast<int>(stations_.size())) return;
     auto& st = stations_[active_idx_];
     if (st.order.empty()) return;
@@ -943,9 +1093,13 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
 }
 
 void StationManager::control_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     InputPoller input(cfg_.keys);
     int icon_ticks = 0;
     uint64_t toast_seq = 0;
+    bool last_hud_visible = false;
+    uint64_t last_hud_toast = 0;
+    int last_hud_active_sec = -1;
 
     HudSnapshot hsnap;
     hsnap.enabled = cfg_.show_hud;
@@ -962,10 +1116,39 @@ void StationManager::control_loop() {
         // Skip during an active volume-key hold so the slider animates at full 60 Hz with zero jitter.
         if (!input.is_holding_volume() && (icon_ticks++ % 2) == 0) {
             engine::keep_icons(game_image_);
+            // Poll equipped headphones state at ~5 Hz (~0 ns read-only ECS lookup)
+            if ((icon_ticks % 4) == 1) {
+                phone_music_.set_headphones_equipped(engine::are_headphones_equipped(game_image_));
+            }
         }
 
-        // Detect pause menu / map state and active custom station
+        // Keep PhoneMusic in sync with vehicle / other-radio state & auto-tune on-foot headphone radio
+        bool in_veh_now = engine::is_player_in_vehicle(game_image_);
+        phone_music_.set_in_vehicle(in_veh_now);
+        if (phone_station_idx_ >= 0) {
+            bool other_playing = engine::is_other_radio_playing(game_image_, phone_station_idx_);
+            phone_music_.set_external_radio_active(other_playing);
+
+            uint64_t pseq = phone_music_.user_play_seq();
+            if (pseq != last_phone_play_seq_) {
+                last_phone_play_seq_ = pseq;
+                if (!in_veh_now && engine::are_headphones_equipped(game_image_)) {
+                    auto np = phone_music_.now_playing();
+                    if (np.playing && !np.paused && active_idx_ != phone_station_idx_) {
+                        engine::request_tune_headphone_radio(phone_station_idx_);
+                    }
+                }
+            }
+        }
+
+        // Detect pause menu / phone / native phone Music launch / active custom station
         bool pause_open = engine::is_pause_menu_open(game_image_);
+        bool phone_open = !pause_open && engine::is_phone_open(game_image_);
+        phone_ui_.set_game_state(phone_open, pause_open);
+        if (!pause_open && engine::consume_phone_music_launch()) {
+            phone_ui_.open_app(true);
+        }
+
         int detected = engine::detect_active_station(game_image_);
         bool wheel_open = !pause_open && engine::is_radio_wheel_open(game_image_);
         int tuned_idx = wheel_open ? engine::detect_tuned_station(game_image_) : -1;
@@ -980,11 +1163,12 @@ void StationManager::control_loop() {
             if (detected != active_idx_) {
                 switch_to_station(detected);
             }
+            was_in_veh_ = in_veh_now;
         }
 
-        // Poll keyboard & controller shortcuts
+        // Poll keyboard & controller shortcuts (suppressed while typing inside Phone Music app)
         bool bump_toast = false;
-        ControlAction act = input.poll();
+        ControlAction act = phone_ui_.is_app_open() ? ControlAction::None : input.poll();
         if (act != ControlAction::None) {
             handle_control_action(act, tuned_idx, bump_toast);
             if (bump_toast) ++toast_seq;
@@ -1053,11 +1237,19 @@ void StationManager::control_loop() {
                     hsnap.duration_sec = 0.0;
                 }
             }
-            hud_.update(hsnap);
+            // Only wake the GDI+ HUD thread when visible or transitioning to hidden/toast (0% idle CPU!)
+            bool want_hud = hsnap.wheel_open || (toast_seq != last_hud_toast);
+            int cur_sec = static_cast<int>(hsnap.elapsed_sec);
+            if (want_hud || last_hud_visible || (hsnap.wheel_open && cur_sec != last_hud_active_sec)) {
+                hud_.update(hsnap);
+                last_hud_visible = want_hud;
+                last_hud_toast = toast_seq;
+                last_hud_active_sec = cur_sec;
+            }
         }
 
-        // 0% extra CPU during normal gameplay (~28 Hz); boost to ~60 Hz strictly while holding volume keys
-        Sleep(input.is_holding_volume() ? 15 : 35);
+        // Low-overhead idle (~20 Hz); boost to ~60 Hz strictly while holding volume keys
+        Sleep(input.is_holding_volume() ? 16 : 50);
     }
 }
 
@@ -1245,6 +1437,10 @@ void StationManager::decoder_loop() {
             // Track finished -> advance to next track seamlessly
             dec.close();
             open_track = SIZE_MAX;
+            if (cur_station == phone_station_idx_) {
+                phone_music_.notify_car_track_finished();
+                continue;
+            }
             std::lock_guard<std::mutex> lk(mu_);
             if (cur_station == active_idx_ && cur_gen == command_gen_ && !stations_[cur_station].order.empty()) {
                 auto& st = stations_[cur_station];
@@ -1287,13 +1483,22 @@ void StationManager::decoder_loop() {
             }
         }
 
-        // Update elapsed timestamp for radio clock / PrevTrack behavior
+        // Update elapsed timestamp for radio clock / PrevTrack / phone sync
+        double synced_elapsed = -1.0;
+        double synced_dur = 0.0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (cur_station == active_idx_ && command_gen_ == local_gen) {
                 stations_[cur_station].elapsed_sec += static_cast<double>(pushed) / static_cast<double>(kSampleRate);
                 stations_[cur_station].last_clock_update = std::chrono::steady_clock::now();
+                if (cur_station == phone_station_idx_) {
+                    synced_elapsed = stations_[cur_station].elapsed_sec;
+                    synced_dur = dec.duration_seconds();
+                }
             }
+        }
+        if (synced_elapsed >= 0.0) {
+            phone_music_.update_car_progress(synced_elapsed, synced_dur);
         }
     }
 

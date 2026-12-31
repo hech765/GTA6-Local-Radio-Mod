@@ -334,6 +334,44 @@ function Install-YtDlp([string]$TargetDir) {
     }
 }
 
+function Install-Deno([string]$TargetDir) {
+    $denoZipUrl = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip'
+    $toolsDir = Join-Path $TargetDir 'tools'
+    $destExe = Join-Path $toolsDir 'deno.exe'
+    $tempZip = Join-Path $env:TEMP ('deno_win_' + [guid]::NewGuid().ToString('N') + '.zip')
+    $tempExtract = Join-Path $env:TEMP ('deno_ext_' + [guid]::NewGuid().ToString('N'))
+    $prevProgress = $ProgressPreference
+    try {
+        if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+        }
+        Write-Host 'Downloading official Deno JS runtime (helps yt-dlp solve YouTube challenges)...' -ForegroundColor Cyan
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $denoZipUrl -OutFile $tempZip -UseBasicParsing
+
+        New-Item -ItemType Directory -Force -Path $tempExtract | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($tempZip, $tempExtract)
+
+        $candExe = Join-Path $tempExtract 'deno.exe'
+        if (-not (Test-Path -LiteralPath $candExe -PathType Leaf)) {
+            throw 'Extracted deno zip did not contain deno.exe.'
+        }
+        Copy-Item -LiteralPath $candExe -Destination $destExe -Force
+        Write-Host "Installed Deno JS runtime -> $destExe" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "WARNING: Could not install deno.exe: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host 'yt-dlp will still run without Deno, or retry via option [6].' -ForegroundColor DarkGray
+        return $false
+    } finally {
+        $ProgressPreference = $prevProgress
+        if (Test-Path -LiteralPath $tempZip -PathType Leaf) { Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tempExtract -PathType Container) { Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Invoke-PreSync([string]$TargetDir) {
     $asiPath = Join-Path $TargetDir $AsiName
     if (-not (Test-Path -LiteralPath $asiPath -PathType Leaf)) {
@@ -470,15 +508,20 @@ function Do-Install {
     if ($enableStream -ine 'n') {
         if ($onedirInstalled) {
             Write-Host "Found existing one-folder yt-dlp at $onedirExe" -ForegroundColor DarkGray
-            $updYt = Read-Host 'Update existing yt-dlp to latest? (y/N)'
+            $updYt = Read-Host 'Update existing yt-dlp + Deno to latest? (y/N)'
             if ($updYt -ieq 'y') {
                 $null = Install-YtDlp $targetDir
+                $null = Install-Deno $targetDir
+            } elseif (-not (Test-Path -LiteralPath (Join-Path $targetDir 'tools\deno.exe') -PathType Leaf)) {
+                $null = Install-Deno $targetDir
             }
         } elseif ($legacyInstalled) {
-            Write-Host 'Upgrading legacy single-file yt-dlp.exe to faster one-folder yt-dlp_win.zip (fixes Defender lag)...' -ForegroundColor Yellow
+            Write-Host 'Upgrading legacy single-file yt-dlp.exe to faster one-folder yt-dlp_win.zip + Deno...' -ForegroundColor Yellow
             $null = Install-YtDlp $targetDir
+            $null = Install-Deno $targetDir
         } else {
             $null = Install-YtDlp $targetDir
+            $null = Install-Deno $targetDir
         }
         $existingLinks = Find-LinksFiles $stationsDir
         if ($existingLinks.Count -gt 0) {
@@ -583,6 +626,7 @@ function Do-InstallYtDlp {
         New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
     }
     $null = Install-YtDlp $targetDir
+    $null = Install-Deno $targetDir
 }
 
 function Do-OpenStations {

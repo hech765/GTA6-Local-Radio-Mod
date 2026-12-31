@@ -160,4 +160,93 @@ std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& 
     return generate_badge(station_name, station_index);
 }
 
+std::vector<uint8_t> generate_headphone_icon_256() {
+    std::vector<uint8_t> out(kIconBytes, 0);
+    const float cx = 127.5f, cy = 127.5f;
+
+    auto blend = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
+        if (x < 0 || x >= 256 || y < 0 || y >= 256 || a <= 0.0f) return;
+        a = std::clamp(a, 0.0f, 1.0f);
+        size_t o = (static_cast<size_t>(y) * 256u + static_cast<size_t>(x)) * 4u;
+        float dst_a = out[o + 3] / 255.0f;
+        float out_a = a + dst_a * (1.0f - a);
+        if (out_a <= 1e-5f) return;
+        out[o + 0] = static_cast<uint8_t>(std::clamp((r * a + out[o + 0] * dst_a * (1.0f - a)) / out_a, 0.0f, 255.0f));
+        out[o + 1] = static_cast<uint8_t>(std::clamp((g * a + out[o + 1] * dst_a * (1.0f - a)) / out_a, 0.0f, 255.0f));
+        out[o + 2] = static_cast<uint8_t>(std::clamp((b * a + out[o + 2] * dst_a * (1.0f - a)) / out_a, 0.0f, 255.0f));
+        out[o + 3] = static_cast<uint8_t>(std::clamp(out_a * 255.0f, 0.0f, 255.0f));
+    };
+
+    auto sd_rrect = [](float px, float py, float rx, float ry, float rw, float rh, float rad) {
+        float bx = rx + rw * 0.5f, by = ry + rh * 0.5f;
+        float qx = std::fabs(px - bx) - (rw * 0.5f - rad);
+        float qy = std::fabs(py - by) - (rh * 0.5f - rad);
+        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rad;
+    };
+
+    for (int y = 0; y < 256; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            float fx = static_cast<float>(x);
+            float fy = static_cast<float>(y);
+            float dx = fx - cx;
+            float dy = fy - cy;
+            float dist = std::sqrt(dx * dx + dy * dy);
+
+            // 1. Sleek circular app badge matching GTA VI's iFruit phone icon style (dark indigo-teal gradient)
+            float bg_a = std::clamp(118.0f - dist, 0.0f, 1.0f);
+            if (bg_a > 0.0f) {
+                float t = std::clamp((fy - 10.0f) / 236.0f, 0.0f, 1.0f);
+                uint8_t br = static_cast<uint8_t>(26 + (14 - 26) * t);
+                uint8_t bg = static_cast<uint8_t>(44 + (20 - 44) * t);
+                uint8_t bb = static_cast<uint8_t>(62 + (32 - 62) * t);
+                // Subtle luminous inner accent ring
+                float ring = std::fabs(dist - 114.5f);
+                if (ring < 3.0f) {
+                    float ra = std::clamp(1.0f - ring / 3.0f, 0.0f, 1.0f) * 0.45f;
+                    br = static_cast<uint8_t>(br * (1.0f - ra) + 64 * ra);
+                    bg = static_cast<uint8_t>(bg * (1.0f - ra) + 218 * ra);
+                    bb = static_cast<uint8_t>(bb * (1.0f - ra) + 148 * ra);
+                }
+                blend(x, y, br, bg, bb, bg_a);
+            }
+
+            // 2. Crisp white over-ear Studio Headphones logo
+            float h_cov = 0.0f;
+
+            // Headband arch centered at (127.5, 134), radius 64, thickness 15 (upper semicircle + side stems)
+            float adx = fx - cx;
+            float ady = fy - 134.0f;
+            float adist = std::sqrt(adx * adx + ady * ady);
+            if (ady <= 10.0f) {
+                float band_d = std::fabs(adist - 62.0f) - 7.8f;
+                if (ady > 0.0f) band_d = std::max(band_d, ady - 4.0f);
+                h_cov = std::max(h_cov, std::clamp(0.7f - band_d, 0.0f, 1.0f));
+            }
+            // Inner cushion line on top of headband (subtle accent)
+            if (ady < -34.0f) {
+                float pad_d = std::fabs(adist - 53.5f) - 2.6f;
+                float pad_a = std::clamp(0.7f - pad_d, 0.0f, 1.0f) * 0.85f;
+                if (pad_a > 0.0f) blend(x, y, 48, 212, 126, pad_a);
+            }
+
+            // Left & right earcup outer shells (rounded pills)
+            float l_cup = sd_rrect(fx, fy, 52.0f, 122.0f, 28.0f, 56.0f, 12.5f);
+            float r_cup = sd_rrect(fx, fy, 176.0f, 122.0f, 28.0f, 56.0f, 12.5f);
+            h_cov = std::max(h_cov, std::clamp(0.7f - l_cup, 0.0f, 1.0f));
+            h_cov = std::max(h_cov, std::clamp(0.7f - r_cup, 0.0f, 1.0f));
+
+            // Inner ear cushions (accented slightly on the inside edge)
+            float l_in = sd_rrect(fx, fy, 74.0f, 128.0f, 12.0f, 44.0f, 5.5f);
+            float r_in = sd_rrect(fx, fy, 170.0f, 128.0f, 12.0f, 44.0f, 5.5f);
+            float in_cov = std::max(std::clamp(0.7f - l_in, 0.0f, 1.0f),
+                                    std::clamp(0.7f - r_in, 0.0f, 1.0f));
+
+            if (h_cov > 0.0f) blend(x, y, 248, 250, 254, h_cov);
+            if (in_cov > 0.0f) blend(x, y, 48, 212, 126, in_cov);
+        }
+    }
+    return out;
+}
+
 } // namespace lr

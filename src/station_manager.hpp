@@ -5,6 +5,8 @@
 #include "engine_hooks.hpp"
 #include "hud_overlay.hpp"
 #include "input.hpp"
+#include "phone_music.hpp"
+#include "phone_ui.hpp"
 #include "ring_buffer.hpp"
 #include "sabrina_sync.hpp"
 #include "tags.hpp"
@@ -33,6 +35,7 @@ struct GlobalConfig {
     bool normalize_lufs = true;
     float target_lufs = -14.0f;
     float master_volume = 1.0f;
+    int phone_music_vk = VK_F8;
     ControlKeys keys;
     SyncConfig streaming;
 };
@@ -52,6 +55,7 @@ struct StationData {
     bool radio_clock = true;
     float volume = 1.0f;
     bool has_stream_links = false;
+    bool is_phone_station = false;
     std::string sync_status_title;
     std::string sync_status_subtitle;
 
@@ -103,6 +107,8 @@ private:
     void publish_now_playing(int idx);
     void on_track_ready(int station_idx, const std::filesystem::path& path);
     void on_sync_status(int station_idx, const std::string& title, const std::string& subtitle);
+    void on_phone_music_changed();
+    void sync_phone_station_locked(bool force_reload);
     void request_prefetch_next(int station_idx);
 
     struct PrefetchJob {
@@ -125,6 +131,12 @@ private:
     StereoRingBuffer<> ring_;
     HudOverlay hud_;
     SabrinaSync sabrina_sync_;
+    PhoneMusic phone_music_;
+    PhoneUi phone_ui_;
+    int phone_station_idx_ = -1;
+    std::string last_phone_vid_;
+    bool was_in_veh_ = false;
+    uint64_t last_phone_play_seq_ = 0;
 
     std::mutex mu_;
     std::condition_variable cv_;

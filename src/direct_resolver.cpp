@@ -1712,6 +1712,272 @@ std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
     return {};
 }
 
+std::filesystem::path find_deno_executable(const std::filesystem::path& ytdlp_exe) {
+    std::error_code ec;
+    if (!ytdlp_exe.empty()) {
+        auto dir = ytdlp_exe.parent_path();
+        if (!dir.empty()) {
+            auto same = dir / L"deno.exe";
+            if (std::filesystem::is_regular_file(same, ec)) return same;
+            auto parent = dir.parent_path();
+            if (!parent.empty()) {
+                auto sibling = parent / L"deno.exe";
+                if (std::filesystem::is_regular_file(sibling, ec)) return sibling;
+                auto sib_sub = parent / L"deno" / L"deno.exe";
+                if (std::filesystem::is_regular_file(sib_sub, ec)) return sib_sub;
+            }
+        }
+    }
+    wchar_t buf[1024]{};
+    DWORD n = SearchPathW(nullptr, L"deno.exe", nullptr,
+                          static_cast<DWORD>(std::size(buf)), buf, nullptr);
+    if (n > 0 && n < std::size(buf)) {
+        std::filesystem::path found(std::wstring(buf, n));
+        if (std::filesystem::is_regular_file(found, ec)) return found;
+    }
+    return {};
+}
+
+namespace {
+
+std::string find_browse_id_in_node(const json::Value* node, int depth = 0) {
+    if (!node || depth > 12) return {};
+    if (node->is_object()) {
+        std::string direct = node->get_str("browseId");
+        if (direct.rfind("MPREb_", 0) == 0 || direct.rfind("OLAK5uy_", 0) == 0) return direct;
+        for (const auto& [k, v] : node->obj) {
+            std::string found = find_browse_id_in_node(&v, depth + 1);
+            if (!found.empty()) return found;
+        }
+    } else if (node->is_array()) {
+        for (const auto& el : node->arr) {
+            std::string found = find_browse_id_in_node(&el, depth + 1);
+            if (!found.empty()) return found;
+        }
+    }
+    return {};
+}
+
+void collect_ytm_album_results(const json::Value& node,
+                               std::vector<YtmSearchResult>& out,
+                               std::unordered_set<std::string>& seen_ids,
+                               int limit,
+                               int depth = 0) {
+    if (depth > 32 || static_cast<int>(out.size()) >= limit) return;
+    if (node.is_object()) {
+        if (const auto* r = node.get("musicResponsiveListItemRenderer"); r && r->is_object()) {
+            std::string bid = find_browse_id_in_node(r->get("navigationEndpoint"));
+            if (bid.empty()) bid = find_browse_id_in_node(r);
+            if (!bid.empty() && seen_ids.insert(bid).second) {
+                YtmSearchResult res;
+                res.is_album = true;
+                res.id = bid;
+                res.cover_url = pick_best_thumbnail(r->get("thumbnail"));
+                if (const auto* flex = r->get("flexColumns"); flex && flex->is_array()) {
+                    if (!flex->arr.empty() && flex->arr[0].is_object()) {
+                        if (const auto* col0 = flex->arr[0].get("musicResponsiveListItemFlexColumnRenderer")) {
+                            res.title = join_runs_text(col0->get("text"));
+                        }
+                    }
+                    for (size_t ci = 1; ci < flex->arr.size(); ++ci) {
+                        if (!flex->arr[ci].is_object()) continue;
+                        const auto* col = flex->arr[ci].get("musicResponsiveListItemFlexColumnRenderer");
+                        if (!col || !col->is_object()) continue;
+                        auto segs = split_ytm_metadata_segments(join_runs_text(col->get("text")));
+                        for (const auto& seg : segs) {
+                            if (is_ytm_metadata_badge(seg)) continue;
+                            if (seg.size() == 4 && is_all_digits(seg)) {
+                                if (res.album.empty()) res.album = seg; // year
+                                continue;
+                            }
+                            if (res.artist.empty()) res.artist = strip_topic_suffix(seg);
+                        }
+                    }
+                }
+                if (!res.title.empty()) {
+                    out.push_back(std::move(res));
+                }
+            }
+            return;
+        }
+        for (const auto& [k, v] : node.obj) {
+            collect_ytm_album_results(v, out, seen_ids, limit, depth + 1);
+        }
+    } else if (node.is_array()) {
+        for (const auto& el : node.arr) {
+            collect_ytm_album_results(el, out, seen_ids, limit, depth + 1);
+        }
+    }
+}
+
+} // namespace
+
+bool search_youtube_music(const std::string& query,
+                          bool search_albums,
+                          int limit,
+                          std::vector<YtmSearchResult>& out,
+                          std::string* out_err,
+                          const DirectEndpoints& ep) {
+    out.clear();
+    std::string q = trim(query);
+    if (q.empty()) {
+        set_err(out_err, "empty search query");
+        return false;
+    }
+    if (limit <= 0) limit = 12;
+    if (ep.ytm_innertube.empty()) {
+        set_err(out_err, "YouTube Music search endpoint unavailable");
+        return false;
+    }
+
+    // Songs filter vs Albums filter on YouTube Music InnerTube WEB_REMIX
+    const char* params = search_albums
+        ? "EgWKAQIYAWoKEAkQBRAKEAMQBA=="
+        : "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
+
+    std::string payload =
+        "{\"context\":{\"client\":{"
+        "\"clientName\":\"WEB_REMIX\","
+        "\"clientVersion\":\"1.20261201.01.00\","
+        "\"hl\":\"en\",\"gl\":\"US\""
+        "}},\"query\":" + json::escape_string(q) +
+        ",\"params\":\"" + std::string(params) + "\"}";
+
+    std::string headers =
+        std::string(kBrowserHeaders) +
+        "Content-Type: application/json\r\n"
+        "Origin: https://music.youtube.com\r\n"
+        "Referer: https://music.youtube.com/\r\n"
+        "X-YouTube-Client-Name: 67\r\n"
+        "X-YouTube-Client-Version: 1.20261201.01.00\r\n";
+
+    auto resp = http::request("POST", ep.ytm_innertube, payload, headers, 15000);
+    if (!resp.ok()) {
+        set_err(out_err, "Search failed: " +
+                (resp.error.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error));
+        return false;
+    }
+
+    json::Value root;
+    if (!json::parse(resp.body, root) || !root.is_object()) {
+        set_err(out_err, "invalid YouTube Music search JSON");
+        return false;
+    }
+
+    if (search_albums) {
+        std::unordered_set<std::string> seen;
+        collect_ytm_album_results(root, out, seen, limit);
+    } else {
+        std::vector<MatchCandidate> cands;
+        std::unordered_set<std::string> seen;
+        collect_ytm_candidates(root, cands, seen);
+        for (const auto& c : cands) {
+            if (static_cast<int>(out.size()) >= limit) break;
+            if (!is_valid_youtube_video_id(c.video_id) || c.title.empty()) continue;
+            YtmSearchResult r;
+            r.is_album = false;
+            r.id = c.video_id;
+            r.title = c.title;
+            r.artist = c.artist;
+            r.cover_url = c.cover_url;
+            r.duration_seconds = c.duration_seconds;
+            out.push_back(std::move(r));
+        }
+    }
+
+    if (out.empty()) {
+        set_err(out_err, search_albums ? "No albums found" : "No songs found");
+        return false;
+    }
+    return true;
+}
+
+bool resolve_ytm_album(const std::string& browse_id,
+                       int max_tracks,
+                       ResolvedResource& out,
+                       std::string* out_err,
+                       const DirectEndpoints& ep) {
+    out = ResolvedResource{};
+    std::string bid = trim(browse_id);
+    if (bid.empty() || ep.ytm_browse.empty()) {
+        set_err(out_err, "invalid album browse ID");
+        return false;
+    }
+    if (max_tracks <= 0) max_tracks = 50;
+
+    std::string payload =
+        "{\"context\":{\"client\":{"
+        "\"clientName\":\"WEB_REMIX\","
+        "\"clientVersion\":\"1.20261201.01.00\","
+        "\"hl\":\"en\",\"gl\":\"US\""
+        "}},\"browseId\":" + json::escape_string(bid) + "}";
+
+    std::string headers =
+        std::string(kBrowserHeaders) +
+        "Content-Type: application/json\r\n"
+        "Origin: https://music.youtube.com\r\n"
+        "Referer: https://music.youtube.com/\r\n"
+        "X-YouTube-Client-Name: 67\r\n"
+        "X-YouTube-Client-Version: 1.20261201.01.00\r\n";
+
+    auto resp = http::request("POST", ep.ytm_browse, payload, headers, 15000);
+    if (!resp.ok()) {
+        set_err(out_err, "Album lookup failed: " +
+                (resp.error.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error));
+        return false;
+    }
+
+    json::Value root;
+    if (!json::parse(resp.body, root) || !root.is_object()) {
+        set_err(out_err, "invalid album JSON");
+        return false;
+    }
+
+    // Extract album header title/cover if present
+    std::string album_artist;
+    if (const auto* hdr = root.get("header"); hdr && hdr->is_object()) {
+        const json::Value* dhr = hdr->get("musicDetailHeaderRenderer");
+        if (!dhr) dhr = hdr->get("musicResponsiveHeaderRenderer");
+        if (dhr && dhr->is_object()) {
+            out.title = join_runs_text(dhr->get("title"));
+            out.cover_url = pick_best_thumbnail(dhr->get("thumbnail"));
+            auto segs = split_ytm_metadata_segments(join_runs_text(dhr->get("subtitle")));
+            for (const auto& s : segs) {
+                if (!is_ytm_metadata_badge(s) && !(s.size() == 4 && is_all_digits(s))) {
+                    album_artist = strip_topic_suffix(s);
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<MatchCandidate> cands;
+    std::unordered_set<std::string> seen;
+    collect_ytm_candidates(root, cands, seen);
+    for (const auto& c : cands) {
+        if (static_cast<int>(out.tracks.size()) >= max_tracks) break;
+        if (!is_valid_youtube_video_id(c.video_id) || c.title.empty()) continue;
+        ResolvedTrack t;
+        t.id = c.video_id;
+        t.youtube_video_id = c.video_id;
+        t.title = c.title;
+        t.artist = !c.artist.empty() ? c.artist : album_artist;
+        t.album = out.title;
+        t.duration_seconds = c.duration_seconds;
+        t.cover_url = !out.cover_url.empty() ? out.cover_url : c.cover_url;
+        t.source_url = "https://music.youtube.com/watch?v=" + c.video_id;
+        t.provider = "youtube_music";
+        out.tracks.push_back(std::move(t));
+    }
+
+    if (out.tracks.empty()) {
+        set_err(out_err, "No tracks found in album");
+        return false;
+    }
+    if (out.cover_url.empty()) out.cover_url = out.tracks[0].cover_url;
+    return true;
+}
+
 std::unordered_map<std::string, ResolvedAudioStream>
 resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
                                  const std::vector<std::string>& video_ids,
@@ -1751,6 +2017,8 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
         return {};
     };
 
+    const auto deno_exe = find_deno_executable(ytdlp_exe);
+
     auto run_batch = [&](const std::vector<std::wstring>& extra_args) -> bool {
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
@@ -1774,11 +2042,16 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
             L"--no-cache-dir",
             L"--quiet",
         };
+        if (!deno_exe.empty()) {
+            args.push_back(L"--js-runtimes");
+            args.push_back(L"deno:" + deno_exe.wstring());
+        }
         args.insert(args.end(), extra_args.begin(), extra_args.end());
         args.push_back(L"-f");
         args.push_back(
-            L"bestaudio[protocol=https][ext=m4a]/bestaudio[protocol=https][acodec^=mp4a]/"
-            L"bestaudio[protocol=https][ext=mp3]/bestaudio[protocol=https][ext=opus]");
+            L"bestaudio[abr<=160][protocol=https][ext=m4a]/bestaudio[abr<=160][protocol=https][acodec^=mp4a]/"
+            L"bestaudio[abr<=160][protocol=https][ext=mp3]/bestaudio[abr<=160][protocol=https][ext=opus]/"
+            L"bestaudio[protocol=https][ext=m4a]/bestaudio[protocol=https][ext=opus]");
         args.push_back(L"--print");
         args.push_back(L"%(id)s\t%(ext)s\t%(protocol)s\t%(http_headers.User-Agent)s\t%(url)s");
         for (const auto& id : clean_ids) {
@@ -1916,7 +2189,8 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
                                   const std::filesystem::path& output_stem_path,
                                   const std::atomic<bool>& running,
                                   std::filesystem::path& out_downloaded_file,
-                                  std::string* out_err) {
+                                  std::string* out_err,
+                                  bool high_priority) {
     out_downloaded_file.clear();
 
     if (!is_valid_youtube_video_id(video_id)) {
@@ -1950,6 +2224,8 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
         L".m4a", L".mp3", L".opus", L".ogg", L".flac", L".wav"
     };
 
+    const auto deno_exe = find_deno_executable(ytdlp_exe);
+
     auto run_attempt = [&](const std::vector<std::wstring>& extra_args,
                            const std::wstring& fmt_spec,
                            DWORD& out_exit_code,
@@ -1960,12 +2236,28 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
         std::vector<std::wstring> args = {
             L"--no-playlist",
             L"--no-part",
-            L"--no-cache-dir",
             L"--concurrent-fragments",
-            L"1",
+            high_priority ? L"4" : L"1",
+            L"--retries",
+            L"2",
+            L"--socket-timeout",
+            L"15",
             L"--quiet",
             L"--no-warnings",
         };
+        if (high_priority && !output_stem_path.parent_path().empty()) {
+            // Keep yt-dlp's JS player cache on disk so subsequent tracks skip re-downloading base.js
+            auto ytc = output_stem_path.parent_path() / L"ytdlp_cache";
+            std::filesystem::create_directories(ytc, ec);
+            args.push_back(L"--cache-dir");
+            args.push_back(ytc.wstring());
+        } else {
+            args.push_back(L"--no-cache-dir");
+        }
+        if (!deno_exe.empty()) {
+            args.push_back(L"--js-runtimes");
+            args.push_back(L"deno:" + deno_exe.wstring());
+        }
         args.insert(args.end(), extra_args.begin(), extra_args.end());
         args.push_back(L"-f");
         args.push_back(fmt_spec);
@@ -1981,10 +2273,11 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
 
-        // Run strictly at IDLE_PRIORITY_CLASS so yt-dlp PyInstaller unpacks & downloads
-        // never preempt GTA VI / runner render or audio threads.
+        // Interactive phone track playback uses NORMAL_PRIORITY_CLASS so GTA VI's CPU load
+        // doesn't starve Python/Deno startup (drops 18s load down to ~5-6s); background sync stays IDLE.
+        DWORD prio = high_priority ? NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS;
         if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+                            CREATE_NO_WINDOW | prio, nullptr, nullptr, &si, &pi)) {
             set_err(out_err, "CreateProcessW failed for yt-dlp (err " + std::to_string(GetLastError()) + ")");
             return false;
         }
@@ -1992,7 +2285,7 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
         WinHandleGuard h_proc(pi.hProcess);
         WinHandleGuard h_thread(pi.hThread);
 
-        constexpr ULONGLONG kTimeoutMs = 180000;
+        const ULONGLONG kTimeoutMs = high_priority ? 45000 : 180000;
         ULONGLONG start_tick = GetTickCount64();
         for (;;) {
             DWORD wait_rc = WaitForSingleObject(h_proc.h, 100);
@@ -2026,21 +2319,25 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
         return true;
     };
 
+    static const std::wstring kFmt160 =
+        L"140/251/bestaudio[abr<=160][ext=m4a]/bestaudio[abr<=160][acodec^=mp4a]/"
+        L"bestaudio[abr<=160][ext=mp3]/bestaudio[abr<=160][ext=opus]/"
+        L"bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio";
+
     DWORD exit_code = 1;
     bool terminated = false;
-    if (!run_attempt({}, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
-                     exit_code, terminated)) {
+    // Skip HLS/DASH manifest fetches (saves ~2-3s of extra visionos/m3u8 roundtrips)
+    std::vector<std::wstring> fast_args = {
+        L"--extractor-args",
+        L"youtube:skip=hls,dash"
+    };
+    if (!run_attempt(fast_args, kFmt160, exit_code, terminated)) {
         return false;
     }
 
-    // Retry once with alternate YouTube player clients on non-zero exit (handles client/age-gate hiccups)
+    // Retry once with default/alternate clients if fast pass fails
     if (exit_code != 0 && running.load(std::memory_order_relaxed)) {
-        std::vector<std::wstring> retry_args = {
-            L"--extractor-args",
-            L"youtube:player_client=tv,android_vr,ios"
-        };
-        if (!run_attempt(retry_args, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
-                         exit_code, terminated)) {
+        if (!run_attempt({}, kFmt160, exit_code, terminated)) {
             return false;
         }
     }

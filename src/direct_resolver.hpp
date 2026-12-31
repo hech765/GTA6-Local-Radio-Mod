@@ -15,6 +15,7 @@ struct DirectEndpoints {
     std::string itunes_lookup = "https://itunes.apple.com/lookup";
     std::string odesli_api = "https://api.song.link/v1-alpha.1/links";
     std::string ytm_innertube = "https://music.youtube.com/youtubei/v1/search";
+    std::string ytm_browse = "https://music.youtube.com/youtubei/v1/browse";
     std::string yt_oembed = "https://www.youtube.com/oembed";
     std::string spotify_embed_base = "https://open.spotify.com/embed";
     std::string apple_music_web_base = "https://music.apple.com";
@@ -76,6 +77,35 @@ std::string match_youtube_video_id(const ResolvedTrack& track,
 std::filesystem::path find_ytdlp_executable(const std::string& configured_path,
                                             const std::filesystem::path& mod_dir);
 
+// Locate deno.exe JS runtime for yt-dlp (--js-runtimes deno:<path>) so YouTube's JS
+// playback/anti-throttling challenges are solved cleanly without 403 errors.
+std::filesystem::path find_deno_executable(const std::filesystem::path& ytdlp_exe);
+
+struct YtmSearchResult {
+    bool is_album = false;
+    std::string id;        // 11-char videoId (song) or MPREb_... browseId (album)
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string cover_url;
+    int duration_seconds = 0;
+};
+
+// Search YouTube Music directly via InnerTube WEB_REMIX (songs or albums, zero API keys).
+bool search_youtube_music(const std::string& query,
+                          bool search_albums,
+                          int limit,
+                          std::vector<YtmSearchResult>& out,
+                          std::string* out_err = nullptr,
+                          const DirectEndpoints& ep = {});
+
+// Expand a YouTube Music album browseId (e.g. MPREb_...) into its full playable track list.
+bool resolve_ytm_album(const std::string& browse_id,
+                       int max_tracks,
+                       ResolvedResource& out,
+                       std::string* out_err = nullptr,
+                       const DirectEndpoints& ep = {});
+
 struct ResolvedAudioStream {
     std::string video_id;
     std::string url;
@@ -99,7 +129,8 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
                                   const std::filesystem::path& output_stem_path,
                                   const std::atomic<bool>& running,
                                   std::filesystem::path& out_downloaded_file,
-                                  std::string* out_err = nullptr);
+                                  std::string* out_err = nullptr,
+                                  bool high_priority = false);
 
 // Resolve a YouTube / YouTube Music playlist URL via `yt-dlp --flat-playlist --dump-single-json`.
 bool resolve_yt_playlist_ytdlp(const std::filesystem::path& ytdlp_exe,

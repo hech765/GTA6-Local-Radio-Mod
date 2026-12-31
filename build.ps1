@@ -39,6 +39,8 @@ $cppSources = @(
     "src\track_matcher.cpp",
     "src\direct_resolver.cpp",
     "src\sabrina_sync.cpp",
+    "src\phone_music.cpp",
+    "src\phone_ui.cpp",
     "src\station_manager.cpp"
 ) | ForEach-Object { Join-Path $root $_ }
 

@@ -56,9 +56,41 @@ int detect_active_station(uintptr_t image, bool* out_in_car_playing = nullptr);
 // even before playback starts (e.g. while browsing the radio wheel).
 int detect_tuned_station(uintptr_t image);
 
-// Read-only HUD state checks (safe on any thread).
+// Read-only HUD, vehicle & wearable state checks (safe on any thread).
 bool is_radio_wheel_open(uintptr_t image);
 bool is_pause_menu_open(uintptr_t image);
+bool is_phone_open(uintptr_t image);
+bool is_player_in_vehicle(uintptr_t image);
+bool are_headphones_equipped(uintptr_t image);
+// True when either the car radio or on-foot headphone radio is actively playing a station
+// OTHER than `ignore_station_idx` (including any vanilla station like Afrobank FM).
+bool is_other_radio_playing(uintptr_t image, int ignore_station_idx);
+// Request tuning & turning ON GTA VI's native on-foot headphone radio to custom station `idx`
+// (executed safely on GTA VI's game thread on the next tick).
+void request_tune_headphone_radio(int station_idx);
+
+// Returns true once whenever the player selects/launches the native "Music" app icon
+// inside GTA VI's in-game phone home screen.
+bool consume_phone_music_launch();
+// True if the native phone grid hooks installed cleanly.
+bool is_native_phone_app_ready();
+
+constexpr int kPhoneScreenW = 512;
+constexpr int kPhoneScreenH = 1024;
+constexpr size_t kPhoneScreenBytes = static_cast<size_t>(kPhoneScreenW) * kPhoneScreenH * 4;
+
+// True if native 3D phone screen (wallpaper texture override) hooks are ready.
+bool is_phone_screen_ready();
+
+// Show or update the live 512x1024 RGBA8 Music app screen directly on GTA VI's 3D phone glass.
+// Calling with `active = true` hides the home grid/reminders/bottom pill and swaps the wallpaper
+// to a double-buffered native texture containing `rgba_512x1024`.
+// Calling with `active = false` restores the original wallpaper, home grid, reminders, and pill.
+bool set_phone_music_screen(bool active, const uint8_t* rgba_512x1024 = nullptr, size_t byte_len = 0);
+
+// Returns true once whenever the player presses the in-game phone Back input (0xDE4D21CB)
+// while the 3D phone Music screen is active (event is consumed so the phone stays open).
+bool consume_phone_music_back();
 
 // Cleanly restore vtable & function hooks on DLL unload.
 void teardown_all();

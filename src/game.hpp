@@ -17,14 +17,23 @@ constexpr size_t O_STATION_LIST           = 0x040;      // station pointer array
 constexpr size_t O_STATION_COUNT          = 0x840;      // u32 total stations
 constexpr size_t O_WHEEL_COUNT            = 0x964;      // u32 wheel stations
 constexpr size_t O_CHANGE_FLAG            = 0x978;      // u32 change trigger (write 0x00010001)
+constexpr size_t O_RADIO_OWNER            = 0xF54;      // u32 global player radio owner ID
 constexpr size_t O_CUR_STATION            = 0xF60;      // current station pointer
 constexpr size_t O_PLAYER_VEH             = 0xF90;      // player's current vehicle pointer
+constexpr size_t O_PED_EMITTERS_N         = 0xFA0;      // u32 SwissTable group count for on-foot headphone emitters
+constexpr size_t O_PED_EMITTERS_TAB       = 0xFA8;      // ptr to SwissTable of on-foot headphone emitters
 constexpr size_t O_RADIO_ON               = 0x1000;     // u8 radio active flag
 
-// Vehicle emitter lookup & fields
+// Vehicle & on-foot headphone emitter lookup & fields
 constexpr uintptr_t FN_VEH_EMITTER        = 0x00643E10; // (veh, u32 flags, u32 0) -> emitter
+constexpr uintptr_t FN_RADIO_TUNE_INIT    = 0x014E4890; // (void* req_64B) -> req
+constexpr uintptr_t FN_EMITTER_TUNE       = 0x014E4FC0; // (void* emitter, const void* req_64B) -> bool
 constexpr size_t EM_STATION               = 0x1C0;      // emitter -> station*
 constexpr size_t EM_STATE                 = 0x38C;      // u32: 2 = playing, 0 = off, 1 = NPC
+constexpr size_t EM_HEADPHONE_ON          = 0x3D7;      // u8: 1 = on-foot headphone radio ON, 0 = OFF
+
+constexpr uint8_t PRO_RADIO_TUNE_INIT[12] = { 0xC5, 0xF8, 0x28, 0x0D, 0x98, 0x73, 0xC7, 0x04, 0xC5, 0xF8, 0x57, 0xC0 };
+constexpr uint8_t PRO_EMITTER_TUNE[12]    = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53 };
 
 // Station object fields
 constexpr size_t ST_SIZE                  = 0x670;
@@ -106,6 +115,65 @@ constexpr uint32_t  HUD_QUICK_SELECT      = 0x2C790E9Cu; // Shared quick-select 
 constexpr uint32_t  HUD_QS_AUDIO_MENU     = 0x9A00EF05u; // joaat("inventory_audio_menu")
 constexpr uint32_t  HUD_QS_AUDIO_MENU_ALT = 0x392E6CCBu; // companion audio/radio quick-select page (0x141176480)
 constexpr uint32_t  HUD_PAUSE_MENU        = 0x01C46AD2u;
+constexpr uint32_t  HUD_CELLPHONE         = 0xC44A10D7u; // joaat("cellphone")
+
+// Native In-Game Phone Home Grid & Launch Hooks (GTA VI Xbox Series 1.0.2.1)
+constexpr uintptr_t FN_HUD_LOCK             = 0x00004B40;
+constexpr uintptr_t FN_HUD_UNLOCK           = 0x04D9DAB0;
+constexpr uintptr_t G_HUD_LOCK_OBJ          = 0x0AAD44E0;
+constexpr uintptr_t G_PHONE_BINDING_TABLE   = 0x09E24948;
+constexpr uintptr_t FN_PHONE_RESOLVE_HANDLE = 0x01540FD0;
+constexpr uintptr_t FN_PHONE_REG_OBJ        = 0x044CCEE0;
+constexpr uintptr_t FN_PHONE_UNREG_OBJ      = 0x044CE460;
+constexpr uintptr_t FN_PHONE_NOTIFY_CLEARED = 0x044CC860;
+constexpr uintptr_t FN_PHONE_CREATE_TEXT    = 0x037589B0;
+constexpr uintptr_t FN_PHONE_EVENT_PEEK     = 0x044D1130;
+constexpr uintptr_t FN_PHONE_NEW_OBJ        = 0x007CD470;
+constexpr uintptr_t FN_PHONE_ARRAY_STORE    = 0x03DFDBB0;
+constexpr uintptr_t FN_PHONE_FIELD_IMPL     = 0x01517F10;
+constexpr uintptr_t FN_PHONE_APPENDED_IMPL  = 0x044D1310;
+
+constexpr uint8_t PRO_PHONE_REG[5]          = { 0x56, 0x48, 0x83, 0xEC, 0x30 };
+constexpr uint8_t PRO_PHONE_UNREG[5]        = { 0x56, 0x48, 0x83, 0xEC, 0x30 };
+constexpr uint8_t PRO_PHONE_CLEARED[6]      = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28 };
+constexpr uint8_t PRO_PHONE_TEXT[7]         = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30 };
+constexpr uint8_t PRO_PHONE_EVENT_PEEK[6]   = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28 };
+
+// Native UI picture store & wallpaper override (GTA VI 1.0.2.1)
+constexpr uintptr_t FN_PIC_CREATE_TEXTURE   = 0x0034BEB0;
+constexpr uintptr_t FN_PIC_ALLOC            = 0x04F97130;
+constexpr uintptr_t FN_PIC_MAKE_DICT        = 0x01D5A370;
+constexpr uintptr_t FN_PIC_ADD_TEXTURE      = 0x05C061F0;
+constexpr uintptr_t FN_PIC_REG_DICT         = 0x01D5A3E0;
+constexpr uintptr_t FN_PIC_KEY_EXISTS       = 0x01D5A310;
+constexpr uintptr_t FN_PIC_RELEASE_TEXTURE  = 0x04FB0380;
+constexpr uintptr_t FN_PIC_STORE_LOOKUP     = 0x01A2FED0;
+constexpr uintptr_t G_PIC_STORE             = 0x0AB42E88;
+constexpr uintptr_t VT_PIC_STORE            = 0x061CF7C0;
+constexpr uintptr_t FN_PIC_ASSET_OVERRIDE   = 0x04037A10;
+constexpr uintptr_t FN_PIC_NATURAL_SIZE     = 0x015BE960;
+constexpr uintptr_t FN_PHONE_NOTIFY_FIELD   = 0x044CC9A0;
+constexpr uintptr_t FN_PHONE_CLEARED_IMPL   = 0x05A74BB0;
+constexpr uintptr_t FN_WIDGET_SET_VISIBLE      = 0x00B844A0;
+constexpr uintptr_t VT_WIDGET_TEXT_A           = 0x061A2C90;
+constexpr uintptr_t VT_WIDGET_TEXT_B           = 0x061A38E0;
+constexpr uintptr_t FN_PAD_DISABLE_CONTROL_IMPL = 0x04BED290;
+
+// Local player ped & ECS outfit/wearable component #7 (for equipped headphones detection)
+constexpr uintptr_t G_LOCAL_PLAYER_PED         = 0x0AB56E38;
+constexpr uintptr_t G_ECS_STRIDE               = 0x0ABBEECC;
+constexpr uintptr_t G_ECS_INDEX_TABLE          = 0x0ABBEED8;
+constexpr uintptr_t G_ECS_COMP_POOL            = 0x0ABBEEE8;
+constexpr uint32_t  HASH_HEADPHONES            = 0xBCC9A791u; // joaat("headphones")
+
+constexpr uint8_t PRO_PIC_ASSET_OVERRIDE[5]    = { 0x41, 0x56, 0x56, 0x57, 0x53 };
+constexpr uint8_t PRO_PIC_NATURAL_SIZE[5]      = { 0x56, 0x48, 0x83, 0xEC, 0x20 };
+constexpr uint8_t PRO_PHONE_NOTIFY_FIELD[6]    = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28 };
+constexpr uint8_t PRO_WIDGET_SET_VISIBLE[5]    = { 0x56, 0x48, 0x83, 0xEC, 0x20 };
+constexpr uint8_t PRO_PAD_DISABLE_CONTROL[16]  = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57,
+    0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89
+};
 
 // Expected function prologues for build verification
 constexpr uint8_t PRO_CREATE_STREAM[6]    = { 0x41, 0x56, 0x56, 0x57, 0x55, 0x53 };
@@ -139,11 +207,26 @@ inline bool mem_readable(uintptr_t addr, size_t len) {
     return addr + len <= end;
 }
 
+inline bool fast_ptr_ok(uintptr_t addr) {
+    return addr >= 0x10000ULL && addr < 0x00007FFFFFFFFFFFULL;
+}
+
 inline uintptr_t radio_object(uintptr_t image) {
     if (!image) return 0;
     uintptr_t r = rq(image + GLOBAL_RADIO_RVA);
-    if (!r || !mem_readable(r, 0x1008)) return 0;
-    if (rq(r) != image + RADIO_VTABLE_RVA) return 0;
+    if (!fast_ptr_ok(r)) return 0;
+    // Cache validated radio object address to avoid VirtualQuery kernel syscalls on every poll
+    static std::atomic<uintptr_t> s_cached_r{0};
+    if (r != s_cached_r.load(std::memory_order_acquire)) {
+        if (!mem_readable(r, 0x1008)) return 0;
+        if (rq(r) != image + RADIO_VTABLE_RVA) return 0;
+        s_cached_r.store(r, std::memory_order_release);
+        return r;
+    }
+    if (rq(r) != image + RADIO_VTABLE_RVA) {
+        s_cached_r.store(0, std::memory_order_release);
+        return 0;
+    }
     return r;
 }
 
@@ -162,7 +245,45 @@ inline void set_changed(uintptr_t r) {
     wd(r + O_CHANGE_FLAG, 0x00010001u);
 }
 
-inline uintptr_t player_emitter(uintptr_t image, uintptr_t r) {
+inline uintptr_t player_headphone_emitter(uintptr_t image, uintptr_t r) {
+    if (!image || !r) return 0;
+    uintptr_t ped = rq(image + G_LOCAL_PLAYER_PED);
+    if (!fast_ptr_ok(ped) || !mem_readable(ped + 0x20u, 8)) return 0;
+    uintptr_t p20 = rq(ped + 0x20u);
+    uint64_t key = 0;
+    if (fast_ptr_ok(p20) && mem_readable(p20 + 0x60u, 8)) {
+        key = r64(p20 + 0x60u);
+    }
+    uint32_t groups = rd(r + O_PED_EMITTERS_N);
+    uintptr_t tab = rq(r + O_PED_EMITTERS_TAB);
+    if (groups == 0 || groups > 4096 || (groups & (groups - 1u)) != 0 || !fast_ptr_ok(tab)) return 0;
+
+    // Exact read-only SwissTable probe matching GTA VI's 0x144FD4620 (group stride 0x110, 16x16B slots)
+    const uint32_t mask = groups - 1u;
+    const uint8_t h2 = static_cast<uint8_t>(key & 0x7Fu);
+    uint32_t gidx = (static_cast<uint32_t>(key) >> 7) & mask;
+    for (uint32_t probe = 0; probe < groups; ++probe) {
+        uintptr_t grp = tab + static_cast<size_t>((gidx + probe) & mask) * 0x110u;
+        if (!mem_readable(grp, 0x110u)) return 0;
+        bool has_empty = false;
+        for (uint32_t s = 0; s < 16u; ++s) {
+            uint8_t ctrl = rb(grp + s);
+            if (ctrl == 0x80u) {
+                has_empty = true;
+            } else if (ctrl == h2) {
+                uintptr_t slot = grp + 0x10u + static_cast<size_t>(s) * 0x10u;
+                if (r64(slot) == key) {
+                    uintptr_t em = rq(slot + 8u);
+                    return (fast_ptr_ok(em) && mem_readable(em, 0x3E0u)) ? em : 0;
+                }
+            }
+        }
+        if (has_empty) break;
+    }
+    return 0;
+}
+
+inline uintptr_t player_veh_emitter(uintptr_t image, uintptr_t r) {
     uintptr_t veh = rq(r + O_PLAYER_VEH);
     if (!veh) return 0;
     using Fn = uintptr_t(__stdcall*)(uintptr_t, uint32_t, uint32_t);
@@ -170,9 +291,24 @@ inline uintptr_t player_emitter(uintptr_t image, uintptr_t r) {
     return fn(veh, 1, 0);
 }
 
+// Mirrors GTA VI's 0x144FD4560: active on-foot headphone emitter takes priority, then vehicle emitter,
+// falling back to the off headphone emitter when on foot so wheel hover still sees the tuned station.
+inline uintptr_t player_emitter(uintptr_t image, uintptr_t r) {
+    uintptr_t hp = player_headphone_emitter(image, r);
+    if (hp && rb(hp + EM_HEADPHONE_ON) != 0) return hp;
+    uintptr_t veh = player_veh_emitter(image, r);
+    if (veh) return veh;
+    return hp;
+}
+
 inline uintptr_t player_station_playing(uintptr_t image, uintptr_t r) {
-    uintptr_t em = player_emitter(image, r);
-    if (em) return (rd(em + EM_STATE) == 2) ? rq(em + EM_STATION) : 0;
+    uintptr_t hp = player_headphone_emitter(image, r);
+    if (hp && rb(hp + EM_HEADPHONE_ON) != 0) {
+        return (rd(hp + EM_STATE) == 2) ? rq(hp + EM_STATION) : 0;
+    }
+    uintptr_t veh = player_veh_emitter(image, r);
+    if (veh) return (rd(veh + EM_STATE) == 2) ? rq(veh + EM_STATION) : 0;
+    if (hp) return 0; // On-foot headphone emitter exists and is explicitly OFF
     return current_station(r);
 }
 

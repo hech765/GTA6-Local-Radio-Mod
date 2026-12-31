@@ -21,4 +21,7 @@ std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& 
                                                    const std::string& station_name,
                                                    int station_index);
 
+// Generates a crisp 256x256 RGBA8 circular Headphone app icon (matching GTA VI's in-game phone icon style).
+std::vector<uint8_t> generate_headphone_icon_256();
+
 } // namespace lr

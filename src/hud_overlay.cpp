@@ -873,7 +873,8 @@ void HudOverlay::ui_thread_main() {
                 shown = false;
                 last_rendered_alpha = -1.0f;
             }
-            WaitForSingleObject(wake_event_, 250);
+            if (surf.bmp) surf.release();
+            WaitForSingleObject(wake_event_, INFINITE);
             last_tick_ms = GetTickCount64();
             continue;
         }
@@ -957,9 +958,9 @@ void HudOverlay::ui_thread_main() {
             shown = true;
         }
 
-        // 60 Hz only while fading; 30 ms while steady and open
+        // 60 Hz only while fading; 100 ms while steady and open (minimal DWM/FrameGen impact)
         bool animating = (std::fabs(alpha - target_alpha) > 0.004f);
-        WaitForSingleObject(wake_event_, animating ? 16 : 33);
+        WaitForSingleObject(wake_event_, animating ? 16 : 100);
     }
 
     DestroyWindow(hwnd);
