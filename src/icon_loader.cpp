@@ -193,25 +193,21 @@ std::vector<uint8_t> generate_headphone_icon_256() {
             float dy = fy - cy;
             float dist = std::sqrt(dx * dx + dy * dy);
 
-            // 1. Sleek circular app badge in GTA VI Vice City twilight palette (deep violet-indigo + pink/cyan rim)
+            // 1. Sleek high-contrast GTA VI circular app icon (deep obsidian + subtle Vice Rose rim)
             float bg_a = std::clamp(118.0f - dist, 0.0f, 1.0f);
             if (bg_a > 0.0f) {
                 float ty = std::clamp((fy - 10.0f) / 236.0f, 0.0f, 1.0f);
-                float tx = std::clamp((fx - 10.0f) / 236.0f, 0.0f, 1.0f);
-                // Deep twilight indigo-violet diagonal gradient
-                float br = 44.0f * (1.0f - ty) + 14.0f * ty + 18.0f * (1.0f - tx) * (1.0f - ty);
-                float bg = 18.0f * (1.0f - ty) + 12.0f * ty + 12.0f * tx * ty;
-                float bb = 78.0f * (1.0f - ty) + 34.0f * ty + 16.0f * tx;
-                // Luminous Vice Sunset Pink -> Miami Cyan outer accent ring
+                // Clean Apple/Rockstar deep obsidian gradient (#1C1B22 -> #0A0A0E)
+                float br = 28.0f * (1.0f - ty) + 10.0f * ty;
+                float bg = 27.0f * (1.0f - ty) + 10.0f * ty;
+                float bb = 34.0f * (1.0f - ty) + 14.0f * ty;
+                // Crisp Vice Sunset Rose inner accent ring
                 float ring = std::fabs(dist - 113.5f);
-                if (ring < 3.6f) {
-                    float ra = std::clamp(1.0f - ring / 3.6f, 0.0f, 1.0f) * 0.85f;
-                    float rr = 255.0f * (1.0f - tx) +  44.0f * tx;
-                    float rg =  62.0f * (1.0f - tx) + 230.0f * tx;
-                    float rb = 157.0f * (1.0f - tx) + 245.0f * tx;
-                    br = br * (1.0f - ra) + rr * ra;
-                    bg = bg * (1.0f - ra) + rg * ra;
-                    bb = bb * (1.0f - ra) + rb * ra;
+                if (ring < 3.2f) {
+                    float ra = std::clamp(1.0f - ring / 3.2f, 0.0f, 1.0f) * 0.92f;
+                    br = br * (1.0f - ra) + 255.0f * ra;
+                    bg = bg * (1.0f - ra) +  55.0f * ra;
+                    bb = bb * (1.0f - ra) +  95.0f * ra;
                 }
                 blend(x, y,
                       static_cast<uint8_t>(std::clamp(br, 0.0f, 255.0f)),
@@ -220,10 +216,9 @@ std::vector<uint8_t> generate_headphone_icon_256() {
                       bg_a);
             }
 
-            // 2. Crisp white over-ear Studio Headphones logo
+            // 2. Crisp pure-white over-ear Studio Headphones logo
             float h_cov = 0.0f;
 
-            // Headband arch centered at (127.5, 134), radius 62, thickness 15 (upper semicircle + side stems)
             float adx = fx - cx;
             float ady = fy - 134.0f;
             float adist = std::sqrt(adx * adx + ady * ady);
@@ -232,27 +227,26 @@ std::vector<uint8_t> generate_headphone_icon_256() {
                 if (ady > 0.0f) band_d = std::max(band_d, ady - 4.0f);
                 h_cov = std::max(h_cov, std::clamp(0.7f - band_d, 0.0f, 1.0f));
             }
-            // Inner cushion accent line on top of headband (Vice Sunset Pink)
+            // Subtle Vice Rose headband accent
             if (ady < -34.0f) {
-                float pad_d = std::fabs(adist - 53.5f) - 2.6f;
-                float pad_a = std::clamp(0.7f - pad_d, 0.0f, 1.0f) * 0.92f;
-                if (pad_a > 0.0f) blend(x, y, 255, 62, 157, pad_a);
+                float pad_d = std::fabs(adist - 53.5f) - 2.4f;
+                float pad_a = std::clamp(0.7f - pad_d, 0.0f, 1.0f) * 0.95f;
+                if (pad_a > 0.0f) blend(x, y, 255, 55, 95, pad_a);
             }
 
-            // Left & right earcup outer shells (rounded pills)
             float l_cup = sd_rrect(fx, fy, 52.0f, 122.0f, 28.0f, 56.0f, 12.5f);
             float r_cup = sd_rrect(fx, fy, 176.0f, 122.0f, 28.0f, 56.0f, 12.5f);
             h_cov = std::max(h_cov, std::clamp(0.7f - l_cup, 0.0f, 1.0f));
             h_cov = std::max(h_cov, std::clamp(0.7f - r_cup, 0.0f, 1.0f));
 
-            // Inner ear cushions (Miami Cyan accent)
+            // Crisp Vice Rose inner ear cushions
             float l_in = sd_rrect(fx, fy, 74.0f, 128.0f, 12.0f, 44.0f, 5.5f);
             float r_in = sd_rrect(fx, fy, 170.0f, 128.0f, 12.0f, 44.0f, 5.5f);
             float in_cov = std::max(std::clamp(0.7f - l_in, 0.0f, 1.0f),
                                     std::clamp(0.7f - r_in, 0.0f, 1.0f));
 
-            if (h_cov > 0.0f) blend(x, y, 250, 248, 255, h_cov);
-            if (in_cov > 0.0f) blend(x, y, 44, 230, 245, in_cov);
+            if (h_cov > 0.0f) blend(x, y, 255, 255, 255, h_cov);
+            if (in_cov > 0.0f) blend(x, y, 255, 55, 95, in_cov);
         }
     }
     return out;
