@@ -954,17 +954,42 @@ struct PhoneGdiCache {
     }
 };
 
-void draw_keycap(Graphics& g, const Font& font, const StringFormat& sf_c, const StringFormat& sf_l,
-                 float& x, float y, const wchar_t* key, const wchar_t* label) {
-    float kw = std::max(30.0f, static_cast<float>(std::wcslen(key)) * 9.5f + 13.0f);
-    float lw = static_cast<float>(std::wcslen(label)) * 8.4f + 5.0f;
-    fill_rrect(g, Color(255, 34, 28, 60), x, y + 1.0f, kw, 22.0f, 6.0f);
-    draw_rrect(g, Color(210, 96, 82, 152), 1.2f, x, y + 1.0f, kw, 22.0f, 6.0f);
+struct KeycapItem {
+    const wchar_t* key;
+    const wchar_t* label;
+};
+
+void draw_keycap_row(Graphics& g, const Font& font, const StringFormat& sf_c,
+                     float screen_w, float y, const KeycapItem* items, size_t count) {
+    StringFormat sf_nw;
+    sf_nw.SetAlignment(StringAlignmentNear);
+    sf_nw.SetLineAlignment(StringAlignmentCenter);
+    sf_nw.SetFormatFlags(StringFormatFlagsNoWrap);
+
+    float kws[6]{}, lws[6]{};
+    float total_w = 0.0f;
+    const float gap_item = 10.0f;
+    const float gap_lbl  = 5.0f;
+    for (size_t i = 0; i < count && i < 6; ++i) {
+        RectF kb{}, lb{};
+        g.MeasureString(items[i].key,   -1, &font, PointF(0.0f, 0.0f), &sf_nw, &kb);
+        g.MeasureString(items[i].label, -1, &font, PointF(0.0f, 0.0f), &sf_nw, &lb);
+        kws[i] = std::max(26.0f, std::ceil(kb.Width) + 12.0f);
+        lws[i] = std::ceil(lb.Width) + 3.0f;
+        total_w += kws[i] + gap_lbl + lws[i];
+        if (i + 1 < count) total_w += gap_item;
+    }
+
+    float x = std::max(10.0f, (screen_w - total_w) * 0.5f);
     SolidBrush brK(vc::White());
     SolidBrush brL(vc::Sub());
-    g.DrawString(key, -1, &font, RectF(x, y, kw, 24.0f), &sf_c, &brK);
-    g.DrawString(label, -1, &font, RectF(x + kw + 5.0f, y, lw, 24.0f), &sf_l, &brL);
-    x += kw + lw + 9.0f;
+    for (size_t i = 0; i < count && i < 6; ++i) {
+        fill_rrect(g, Color(255, 34, 28, 60), x, y + 1.0f, kws[i], 22.0f, 6.0f);
+        draw_rrect(g, Color(210, 96, 82, 152), 1.2f, x, y + 1.0f, kws[i], 22.0f, 6.0f);
+        g.DrawString(items[i].key,   -1, &font, RectF(x, y, kws[i], 24.0f), &sf_c, &brK);
+        g.DrawString(items[i].label, -1, &font, RectF(x + kws[i] + gap_lbl, y, lws[i] + 4.0f, 24.0f), &sf_nw, &brL);
+        x += kws[i] + gap_lbl + lws[i] + gap_item;
+    }
 }
 
 // ---- Render 512x1024 Vice City native 3D phone-glass UI ----
@@ -1622,38 +1647,54 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
 
     // ---- Context-Aware Clean Keybind Footer (y = 948 .. 1004) ----
     if (st.typing_search || st.typing_new_pl) {
-        float kx_bar = 44.0f;
-        draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 954.0f, L"TYPE",  L"TEXT");
-        draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 954.0f, L"ENTER", L"DONE");
-        draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 954.0f, L"DEL",   L"CLEAR");
-        draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 954.0f, L"ESC",   L"CANCEL");
+        const KeycapItem keys[] = {
+            { L"TYPE",  L"TEXT" },
+            { L"ENTER", L"DONE" },
+            { L"DEL",   L"CLEAR" },
+            { L"ESC",   L"CANCEL" },
+        };
+        draw_keycap_row(g, f_key, sf_c, W, 954.0f, keys, std::size(keys));
     } else {
-        float kx_bar = 22.0f;
         if (st.tab == 0 && st.focus == 0) {
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ENTER", L"TYPE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"W/S",   L"MOVE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"A/D",   L"TABS");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ESC",   L"EXIT");
+            const KeycapItem keys[] = {
+                { L"ENTER", L"TYPE" },
+                { L"W/S",   L"MOVE" },
+                { L"A/D",   L"TABS" },
+                { L"ESC",   L"EXIT" },
+            };
+            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
         } else if (st.tab == 2) {
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ENTER", L"PLAY");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"DEL/X", L"REMOVE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"A/D",   L"TABS");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ESC",   L"EXIT");
+            const KeycapItem keys[] = {
+                { L"ENTER", L"PLAY" },
+                { L"DEL/X", L"REMOVE" },
+                { L"A/D",   L"TABS" },
+                { L"ESC",   L"EXIT" },
+            };
+            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
         } else if (st.tab == 1 && st.open_playlist_idx < 0) {
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ENTER", L"OPEN");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"TAB",   L"PLAY");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"A/D",   L"TABS");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ESC",   L"EXIT");
+            const KeycapItem keys[] = {
+                { L"ENTER", L"OPEN" },
+                { L"TAB",   L"PLAY" },
+                { L"A/D",   L"TABS" },
+                { L"ESC",   L"EXIT" },
+            };
+            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
         } else if (st.tab == 1 && st.open_playlist_idx >= 0) {
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ENTER", L"PLAY");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"Q",     L"+QUEUE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"DEL/X", L"REMOVE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ESC",   L"BACK");
+            const KeycapItem keys[] = {
+                { L"ENTER", L"PLAY" },
+                { L"Q",     L"+QUEUE" },
+                { L"DEL/X", L"DEL" },
+                { L"ESC",   L"BACK" },
+            };
+            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
         } else {
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ENTER", L"PLAY");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"Q",     L"+QUEUE");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"TAB",   L"+LIST");
-            draw_keycap(g, f_key, sf_c, sf_l, kx_bar, 948.0f, L"ESC",   L"BACK");
+            const KeycapItem keys[] = {
+                { L"ENTER", L"PLAY" },
+                { L"Q",     L"+QUEUE" },
+                { L"TAB",   L"+LIST" },
+                { L"ESC",   L"BACK" },
+            };
+            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
         }
         g.DrawString(L"SPACE PAUSE  \x00B7  [ / ] SKIP  \x00B7  - / = VOL  \x00B7  SCROLL",
                      -1, &f_key, RectF(8.0f, 978.0f, W - 16.0f, 22.0f), &sf_c, &brDim);
