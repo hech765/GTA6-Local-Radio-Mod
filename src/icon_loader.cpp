@@ -193,21 +193,20 @@ std::vector<uint8_t> generate_headphone_icon_256() {
             float dy = fy - cy;
             float dist = std::sqrt(dx * dx + dy * dy);
 
-            // 1. Sleek high-contrast GTA VI circular app icon (deep obsidian + subtle Vice Rose rim)
+            // 1. Sleek high-contrast Spotify-green & obsidian circular app icon
             float bg_a = std::clamp(118.0f - dist, 0.0f, 1.0f);
             if (bg_a > 0.0f) {
                 float ty = std::clamp((fy - 10.0f) / 236.0f, 0.0f, 1.0f);
-                // Clean Apple/Rockstar deep obsidian gradient (#1C1B22 -> #0A0A0E)
-                float br = 28.0f * (1.0f - ty) + 10.0f * ty;
-                float bg = 27.0f * (1.0f - ty) + 10.0f * ty;
-                float bb = 34.0f * (1.0f - ty) + 14.0f * ty;
-                // Crisp Vice Sunset Rose inner accent ring
+                float br = 24.0f * (1.0f - ty) +  8.0f * ty;
+                float bg = 24.0f * (1.0f - ty) +  9.0f * ty;
+                float bb = 26.0f * (1.0f - ty) + 10.0f * ty;
+                // Crisp Spotify Green (#1ED760) inner accent ring
                 float ring = std::fabs(dist - 113.5f);
                 if (ring < 3.2f) {
                     float ra = std::clamp(1.0f - ring / 3.2f, 0.0f, 1.0f) * 0.92f;
-                    br = br * (1.0f - ra) + 255.0f * ra;
-                    bg = bg * (1.0f - ra) +  55.0f * ra;
-                    bb = bb * (1.0f - ra) +  95.0f * ra;
+                    br = br * (1.0f - ra) +  30.0f * ra;
+                    bg = bg * (1.0f - ra) + 215.0f * ra;
+                    bb = bb * (1.0f - ra) +  96.0f * ra;
                 }
                 blend(x, y,
                       static_cast<uint8_t>(std::clamp(br, 0.0f, 255.0f)),
@@ -227,11 +226,11 @@ std::vector<uint8_t> generate_headphone_icon_256() {
                 if (ady > 0.0f) band_d = std::max(band_d, ady - 4.0f);
                 h_cov = std::max(h_cov, std::clamp(0.7f - band_d, 0.0f, 1.0f));
             }
-            // Subtle Vice Rose headband accent
+            // Subtle Spotify Green headband accent
             if (ady < -34.0f) {
                 float pad_d = std::fabs(adist - 53.5f) - 2.4f;
                 float pad_a = std::clamp(0.7f - pad_d, 0.0f, 1.0f) * 0.95f;
-                if (pad_a > 0.0f) blend(x, y, 255, 55, 95, pad_a);
+                if (pad_a > 0.0f) blend(x, y, 30, 215, 96, pad_a);
             }
 
             float l_cup = sd_rrect(fx, fy, 52.0f, 122.0f, 28.0f, 56.0f, 12.5f);
@@ -239,14 +238,14 @@ std::vector<uint8_t> generate_headphone_icon_256() {
             h_cov = std::max(h_cov, std::clamp(0.7f - l_cup, 0.0f, 1.0f));
             h_cov = std::max(h_cov, std::clamp(0.7f - r_cup, 0.0f, 1.0f));
 
-            // Crisp Vice Rose inner ear cushions
+            // Crisp Spotify Green inner ear cushions
             float l_in = sd_rrect(fx, fy, 74.0f, 128.0f, 12.0f, 44.0f, 5.5f);
             float r_in = sd_rrect(fx, fy, 170.0f, 128.0f, 12.0f, 44.0f, 5.5f);
             float in_cov = std::max(std::clamp(0.7f - l_in, 0.0f, 1.0f),
                                     std::clamp(0.7f - r_in, 0.0f, 1.0f));
 
             if (h_cov > 0.0f) blend(x, y, 255, 255, 255, h_cov);
-            if (in_cov > 0.0f) blend(x, y, 255, 55, 95, in_cov);
+            if (in_cov > 0.0f) blend(x, y, 30, 215, 96, in_cov);
         }
     }
     return out;

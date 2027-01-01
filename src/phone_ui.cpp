@@ -354,26 +354,26 @@ struct PhoneSurface {
     ~PhoneSurface() { destroy(); }
 };
 
-// ---- High-Contrast GTA VI Vice Noir Palette (Disciplined: Obsidian + Pure White + One Vice Rose Accent) ----
+// ---- High-Contrast Spotify Green & OLED Black Palette ----
 namespace vc {
-    inline Color Bg()         { return Color(255,   8,   8,  10); } // Pure OLED obsidian
-    inline Color Surface()    { return Color(255,  19,  19,  24); } // Input / dock surface
-    inline Color SurfaceHi()  { return Color(255,  29,  29,  36); } // Focused row fill
-    inline Color DockBg()     { return Color(255,  16,  16,  21); } // Seamless bottom player bar
-    inline Color Rule()       { return Color(255,  36,  36,  44); } // Crisp 1px divider
-    inline Color Border()     { return Color(255,  62,  62,  74); } // Subtle control border
+    inline Color Bg()         { return Color(255,   8,   8,   9); } // Pure OLED black
+    inline Color Surface()    { return Color(255,  20,  20,  22); } // Input / control surface
+    inline Color SurfaceHi()  { return Color(255,  30,  32,  34); } // Focused row fill
+    inline Color DockBg()     { return Color(255,  16,  16,  18); } // Seamless bottom player bar
+    inline Color Rule()       { return Color(255,  38,  38,  42); } // Crisp 1px divider
+    inline Color Border()     { return Color(255,  66,  66,  72); } // Subtle control border
 
-    inline Color Accent()     { return Color(255, 255,  55,  95); } // Signature Vice Rose (single accent!)
-    inline Color AccentHi()   { return Color(255, 255,  98, 126); } // Lighter rose for text on dark
-    inline Color AccentDim()  { return Color(255,  64,  18,  30); } // Subtle rose chip fill
-    inline Color WarnBg()     { return Color(255, 198,  46,  64); }
-    inline Color WarnBar()    { return Color(255,  52,  16,  24); }
+    inline Color Accent()     { return Color(255,  29, 185,  84); } // Spotify Green (#1DB954)
+    inline Color AccentHi()   { return Color(255,  30, 215,  96); } // Bright Spotify Green (#1ED760)
+    inline Color AccentDim()  { return Color(255,  16,  50,  28); } // Deep emerald badge fill
+    inline Color WarnBg()     { return Color(255, 198,  46,  60); }
+    inline Color WarnBar()    { return Color(255,  52,  16,  20); }
     inline Color Amber()      { return Color(255, 255, 196,  92); }
 
     inline Color White()      { return Color(255, 255, 255, 255); }
-    inline Color Sub()        { return Color(255, 174, 174, 188); } // High-contrast readable secondary
-    inline Color Dim()        { return Color(255, 126, 126, 142); } // Subtle metadata / durations
-    inline Color DarkInk()    { return Color(255,   8,   8,  10); }
+    inline Color Sub()        { return Color(255, 179, 179, 184); } // Crisp Spotify secondary (#B3B3B8)
+    inline Color Dim()        { return Color(255, 130, 130, 136); } // Subtle metadata / durations
+    inline Color DarkInk()    { return Color(255,   8,   8,   9); }
 }
 
 // ---- Drawing helpers ----
@@ -425,7 +425,7 @@ void draw_eq_bars(Graphics& g, float x, float y, float h, bool active, int phase
         { 0.94f, 0.58f, 0.78f },
     };
     const float* hs = active ? kH[phase & 3] : kH[0];
-    Color col = active ? vc::Accent() : vc::Sub();
+    Color col = active ? vc::AccentHi() : vc::Sub();
     for (int i = 0; i < 3; ++i) {
         float bh = active ? (h * hs[i]) : (h * 0.34f);
         fill_rrect(g, col, x + i * 5.5f, y + h - bh, 3.6f, bh, 1.5f);
@@ -536,14 +536,14 @@ void draw_track_thumb(Graphics& g, Bitmap* cover, const std::string& seed,
     if (cover) {
         g.DrawImage(cover, x, y, sz, sz);
     } else {
-        // Restrained muted tonal cover tiles (tasteful, high-contrast, never garish rainbow)
+        // Restrained dark monochrome/emerald tonal fallback tiles
         static constexpr uint8_t kTones[][3] = {
-            { 38, 22, 32 }, // Deep Vice Rose
-            { 28, 26, 40 }, // Slate Indigo
-            { 36, 28, 24 }, // Warm Espresso
-            { 24, 34, 38 }, // Deep Teal Slate
-            { 34, 24, 38 }, // Plum Charcoal
-            { 32, 32, 36 }, // Graphite
+            { 20, 42, 28 }, // Deep Spotify Emerald
+            { 28, 30, 34 }, // Dark Graphite
+            { 22, 36, 34 }, // Pine Slate
+            { 34, 34, 38 }, // Charcoal
+            { 24, 38, 26 }, // Forest Ink
+            { 30, 32, 30 }, // Ash
         };
         uint32_t h = joaat(seed);
         const auto& c = kTones[h % std::size(kTones)];
@@ -1035,11 +1035,10 @@ void draw_native_prompt_strip(Graphics& g, const Font& font, const StringFormat&
     }
 }
 
-// ---- Render 512x1024 High-Contrast GTA VI Vice Noir native 3D phone-glass UI ----
+// ---- Render 512x1024 High-Contrast Spotify Green & Black native 3D phone-glass UI ----
 void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const PhoneUiSnapshot& snap,
                          ULONGLONG now, const std::filesystem::path& cache_dir = {}) {
     constexpr float W = static_cast<float>(engine::kPhoneScreenW); // 512
-    constexpr float H = static_cast<float>(engine::kPhoneScreenH); // 1024
 
     st.clamp_focus(snap);
     gc.init();
@@ -1163,9 +1162,9 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
 
             float abw = (mw - 10.0f) * 0.5f;
             float abh = 38.0f;
-            if (st.focus == 2) draw_focus_frame(g, mx, cy, abw, abh, 8.0f, vc::Accent());
+            if (st.focus == 2) draw_focus_frame(g, mx, cy, abw, abh, 8.0f, vc::AccentHi());
             else fill_rrect(g, vc::Accent(), mx, cy, abw, abh, 8.0f);
-            g.DrawString(L"Play All", -1, &f_btn, RectF(mx, cy, abw, abh), &sf_c, &brW);
+            g.DrawString(L"Play All", -1, &f_btn, RectF(mx, cy, abw, abh), &sf_c, &brDark);
 
             float sbx = mx + abw + 10.0f;
             if (st.focus == 3) draw_focus_frame(g, sbx, cy, abw, abh, 8.0f, vc::SurfaceHi());
@@ -1216,9 +1215,9 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
                         RectF prc(mx + mw - 60.0f,  ry + 15.0f, 52.0f, 32.0f);
                         fill_rrect(g, vc::Surface(), qrc.X, qrc.Y, qrc.Width, qrc.Height, 6.0f);
                         draw_rrect(g, vc::Border(), 1.2f, qrc.X, qrc.Y, qrc.Width, qrc.Height, 6.0f);
-                        fill_rrect(g, vc::Accent(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
+                        fill_rrect(g, vc::AccentHi(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
                         g.DrawString(L"+Q",  -1, &f_pill, qrc, &sf_c, &brW);
-                        g.DrawString(L"+PL", -1, &f_pill, prc, &sf_c, &brW);
+                        g.DrawString(L"+PL", -1, &f_pill, prc, &sf_c, &brDark);
                     } else if (t.duration_seconds > 0) {
                         g.DrawString(fmt_time_w(t.duration_seconds, true).c_str(), -1, &f_pill,
                                      RectF(mx + mw - 64.0f, ry, 54.0f, row_h), &sf_r, &brDim);
@@ -1277,16 +1276,16 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
 
                 if (item.is_album) {
                     RectF brc(mx + mw - 68.0f, ry + 15.0f, 60.0f, 32.0f);
-                    fill_rrect(g, focused ? vc::Accent() : vc::Surface(), brc.X, brc.Y, brc.Width, brc.Height, 6.0f);
-                    g.DrawString(L"OPEN", -1, &f_pill, brc, &sf_c, focused ? &brW : &brSub);
+                    fill_rrect(g, focused ? vc::AccentHi() : vc::Surface(), brc.X, brc.Y, brc.Width, brc.Height, 6.0f);
+                    g.DrawString(L"OPEN", -1, &f_pill, brc, &sf_c, focused ? &brDark : &brSub);
                 } else if (focused) {
                     RectF qrc(mx + mw - 114.0f, ry + 15.0f, 48.0f, 32.0f);
                     RectF prc(mx + mw - 60.0f,  ry + 15.0f, 52.0f, 32.0f);
                     fill_rrect(g, vc::Surface(), qrc.X, qrc.Y, qrc.Width, qrc.Height, 6.0f);
                     draw_rrect(g, vc::Border(), 1.2f, qrc.X, qrc.Y, qrc.Width, qrc.Height, 6.0f);
-                    fill_rrect(g, vc::Accent(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
+                    fill_rrect(g, vc::AccentHi(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
                     g.DrawString(L"+Q",  -1, &f_pill, qrc, &sf_c, &brW);
-                    g.DrawString(L"+PL", -1, &f_pill, prc, &sf_c, &brW);
+                    g.DrawString(L"+PL", -1, &f_pill, prc, &sf_c, &brDark);
                 } else if (item.duration_seconds > 0) {
                     g.DrawString(fmt_time_w(item.duration_seconds, true).c_str(), -1, &f_pill,
                                  RectF(mx + mw - 64.0f, ry, 54.0f, row_h), &sf_r, &brDim);
@@ -1312,9 +1311,9 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
 
             float abw = can_del ? (mw - 10.0f) * 0.66f : mw;
             float abh = 40.0f;
-            if (st.focus == 0) draw_focus_frame(g, mx, cy, abw, abh, 8.0f, vc::Accent());
+            if (st.focus == 0) draw_focus_frame(g, mx, cy, abw, abh, 8.0f, vc::AccentHi());
             else fill_rrect(g, vc::Accent(), mx, cy, abw, abh, 8.0f);
-            g.DrawString(L"Play All", -1, &f_btn, RectF(mx, cy, abw, abh), &sf_c, &brW);
+            g.DrawString(L"Play All", -1, &f_btn, RectF(mx, cy, abw, abh), &sf_c, &brDark);
 
             if (can_del) {
                 float dbx = mx + abw + 10.0f;
@@ -1434,8 +1433,8 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
 
                 if (focused) {
                     RectF prc(mx + mw - 78.0f, ry + 17.0f, 70.0f, 32.0f);
-                    fill_rrect(g, vc::Accent(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
-                    g.DrawString(L"TAB \x25B6", -1, &f_pill, prc, &sf_c, &brW);
+                    fill_rrect(g, vc::AccentHi(), prc.X, prc.Y, prc.Width, prc.Height, 6.0f);
+                    g.DrawString(L"TAB \x25B6", -1, &f_pill, prc, &sf_c, &brDark);
                 } else {
                     g.DrawString(L"\x203A", -1, &f_hdr, RectF(mx + mw - 32.0f, ry, 24.0f, row_h), &sf_r, &brDim);
                 }
@@ -1521,7 +1520,7 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
         SolidBrush trkBr(Color(255, 42, 42, 52));
         g.FillRectangle(&trkBr, 0.0f, fy, W, 4.0f);
         if (ratio > 0.003f) {
-            SolidBrush fillBr(show_no_hp ? vc::Amber() : vc::Accent());
+            SolidBrush fillBr(show_no_hp ? vc::Amber() : vc::AccentHi());
             g.FillRectangle(&fillBr, 0.0f, fy, W * ratio, 4.0f);
         }
     }
@@ -1591,12 +1590,12 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
     std::wstring vpct = std::to_wstring(static_cast<int>(std::lround(snap.now.volume * 100.0f))) + L"%";
     g.DrawString(vpct.c_str(), -1, &f_key, RectF(vbx + vbw + 8.0f, r2mid - 10.0f, 44.0f, 20.0f), &sf_l, &brSub);
 
-    // Right-aligned transport: Prev  (White Circle Play/Pause)  Next
+    // Right-aligned transport: Prev  (Spotify Green Circle Play/Pause)  Next
     const float pp_d = 42.0f;
     const float pp_cx = mx + mw - 72.0f;
     draw_prev_icon(g, pp_cx - 52.0f, r2mid, 17.0f, vc::White());
     draw_next_icon(g, pp_cx + 52.0f, r2mid, 17.0f, vc::White());
-    SolidBrush ppBr(show_no_hp ? vc::SurfaceHi() : vc::White());
+    SolidBrush ppBr(show_no_hp ? vc::SurfaceHi() : vc::AccentHi());
     g.FillEllipse(&ppBr, pp_cx - pp_d * 0.5f, r2mid - pp_d * 0.5f, pp_d, pp_d);
     if (actively_playing) {
         draw_pause_icon(g, pp_cx, r2mid, 17.0f, vc::DarkInk());
