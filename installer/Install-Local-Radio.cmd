@@ -22,12 +22,17 @@ $script:DragTarget = $DragTarget
 $Repo = 'hech765/GTA6-Local-Radio-Mod'
 $AsiName = 'local_radio.asi'
 $RunnerMarkers = @(
-    'vodka.exe', 'vodka-launcher.exe',
-    'larp.exe', 'larp-launcher.exe', 'larpslop.exe', 'larpcity.exe', 'lmb.toml', 'lmb.exe', 'lmb-launcher.exe',
+    'tequila.exe', 'tequila-launcher.exe', 'Play-Tequila.cmd',
+    'darner.exe', 'darner-launcher.exe',
+    'suspect.exe', 'suspect-launcher.exe',
+    'vodka.exe', 'vodka-launcher.exe', 'vodka-continued.exe',
+    'larp.exe', 'larp-launcher.exe', 'larpslop.exe', 'larpcity.exe', 'larpcity-launcher.exe',
+    'lmb.toml', 'lmb.exe', 'lmb-launcher.exe',
     'anachronic.exe', 'anachronic-launcher.exe',
-    'victory.exe', 'vesper.exe', 'yotikz.exe',
-    'foxhound.exe', 'darner.exe', 'oceandrive.exe',
-    'vise.exe', 'vise-core.dll'
+    'victory.exe', 'victory-nvidia.exe', 'foxhound.exe', 'vesper.exe', 'yotikz.exe',
+    'oceandrive.exe', 'scarlettport.exe', 'cnf.exe', 'cnf-launcher.exe', 'pengvin.exe',
+    'RecompLauncher.exe', 'AmericasLauncher.exe', 'VILauncher.exe',
+    'vise.exe', 'vise-core.dll', 'vicehook.dll'
 )
 $GenericAsiLoaders = @('dinput8.dll', 'winmm.dll', 'version.dll', 'xinput1_3.dll', 'dsound.dll')
 
@@ -106,7 +111,7 @@ function Select-FolderGui {
     $owner = New-Object System.Windows.Forms.Form
     $owner.TopMost = $true
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Select your GTA VI runner folder (VODKA, Larp, LMB, LarpCity, VIctory, VISE, etc.)'
+    $dlg.Description = 'Select your GTA VI runner folder (Tequila, Darner, Suspect, VODKA, LMB, Anachronic, LarpCity, VIctory, VISE, etc.)'
     $dlg.ShowNewFolderButton = $false
     $res = $dlg.ShowDialog($owner)
     $owner.Dispose()
@@ -127,7 +132,7 @@ function Pick-RunnerFolder {
     }
 
     if (-not $runnerDir) {
-        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, Anachronic, VISE, etc.)...' -ForegroundColor DarkGray
+        Write-Host 'Looking for your GTA VI runner folder (Tequila, Darner, Suspect, VODKA, LMB, Anachronic, VISE, etc.)...' -ForegroundColor DarkGray
         $candidates = Find-RunnerFolders
 
         if ($candidates.Count -gt 0) {
@@ -171,7 +176,7 @@ function Pick-RunnerFolder {
     if ((Test-Path -LiteralPath (Join-Path $runnerDir 'game_scarlett_master.exe')) -and -not (Test-HasRunnerExe $runnerDir)) {
         Write-Host ''
         Write-Host 'WARNING: That looks like the GTA VI game data folder (game_scarlett_master.exe).' -ForegroundColor Yellow
-        Write-Host 'You should normally select the folder containing your runner (vodka.exe, larp.exe, anachronic.exe, etc.) instead.' -ForegroundColor Yellow
+        Write-Host 'You should normally select the folder containing your runner (tequila.exe, darner.exe, suspect.exe, vodka.exe, larp.exe, anachronic.exe, etc.) instead.' -ForegroundColor Yellow
         $cont = Read-Host 'Install here anyway? (y/N)'
         if ($cont -ine 'y') { return $null }
     }

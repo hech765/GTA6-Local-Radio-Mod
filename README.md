@@ -1,6 +1,6 @@
 # GTA6 Local Radio Mod
 
-A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **VODKA**, **Larp**, **Larp More Better (LMB)**, **Anachronic**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
+A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **Tequila**, **Darner**, **Suspect**, **VODKA / VODKA Continued**, **Larp**, **Larp More Better (LMB)**, **Anachronic**, **LarpCity**, **VIctory**, **Foxhound**, **Vesper**, **YOTIKZ**, **OceanDrive**, **ScarlettPort**, **CNF**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
 
 ![In-game GTA VI radio wheel showing custom station, live album cover art, track title/artist, and volume bar](assets/screenshot.jpg)
 
@@ -19,12 +19,15 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 
 `local_radio.asi` locates the mapped **GTA VI Xbox Series v1.0.2.1** (`game_scarlett_master.exe`) image dynamically by code signature rather than by runner name, so it works across any runner that runs the `1.0.2.1` build and loads `.asi` plugins:
 
-- **VODKA** (`mods/`)
+- **Tequila** (`mods/` — if launching via `Play-Tequila.cmd`, make sure `LARP_NO_MODS=0`)
+- **Darner** (`mods/`)
+- **Suspect** (`mods/`)
+- **VODKA / VODKA Continued** (`mods/`)
 - **Larp / Larp More Better (LMB)** (`mods/`)
 - **Anachronic** (`mods/`)
 - **LarpCity** (`mods/`)
-- **VIctory / Vesper / YOTIKZ / Foxhound / Darner / OceanDrive** (`mods/`)
-- **VISE** (`plugins/`)
+- **VIctory / Foxhound / Vesper / YOTIKZ / OceanDrive / ScarlettPort / CNF** (`mods/`)
+- **VISE / ViceHook** (`plugins/`)
 
 `Install-Local-Radio.cmd` automatically detects all of these runner folders (plus generic ASI-loader `mods/` folders) and picks `mods/` or `plugins/` accordingly.
 
@@ -32,7 +35,7 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 
 ### Installer
 1. Close the game.
-2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `anachronic.exe`, `lmb.toml`, etc. is).
+2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `tequila.exe`, `darner.exe`, `suspect.exe`, `vodka.exe`, `larp.exe`, `anachronic.exe`, `lmb.toml`, etc. is).
 3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs the fast one-folder `yt-dlp`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal / Qobuz / Plex links immediately.
    - Use **`[2] Add New Radio Station`** anytime to create extra stations in one click.
    - Use **`[5] Pre-Sync links.txt now`** to download tracks and pre-warm loudness data before launching GTA VI.
@@ -141,7 +144,7 @@ All bindings can be changed in `local_radio.ini`. When you open the radio wheel 
 
 Designed to have effectively **zero FPS impact** compared to running the unmodded game:
 
-- **GPU / Render:** No raw D3D12/Present hooks (never conflicts with DLSS or Frame Generation). On **VISE** (`enable_overlay = true`), the progress & volume bars draw right inside the game frame via VISE's native UI bridge (so Game Bar, ShadowPlay, and OBS Game Capture record them cleanly). On **VODKA / Larp / LMB / Anachronic**, the frameless overlay runs Per-Monitor HiDPI-aware (1:1 crisp rendering on 1440p/1600p/4K displays) and stays hidden (`SW_HIDE`, 0% GPU) during gameplay until the radio wheel opens or volume changes.
+- **GPU / Render:** No raw D3D12/Present hooks (never conflicts with DLSS or Frame Generation). On **VISE** (`enable_overlay = true`), the progress & volume bars draw right inside the game frame via VISE's native UI bridge (so Game Bar, ShadowPlay, and OBS Game Capture record them cleanly). On **Tequila / Darner / Suspect / VODKA / Larp / LMB / Anachronic**, the frameless overlay runs Per-Monitor HiDPI-aware (1:1 crisp rendering on 1440p/1600p/4K displays) and stays hidden (`SW_HIDE`, 0% GPU) during gameplay until the radio wheel opens or volume changes.
 - **CPU:** ~0% when idle (decoder and prefetch threads sleep on condition variables, HUD sleeps when hidden, and disconnected controllers aren't polled every frame), and < 0.2% on modern CPUs while actively decoding at below-normal thread priority. The audio mixer hook is lock-free with zero allocations or syscalls, with a ~12 ms click-free fade ramp on skips, pauses, and station switches.
 - **Memory & VRAM:** ~5–12 MB RAM total (~2.9 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon + 1 prefetched next-track cover, and a lazily allocated, capped 8 MB 32-slot LRU album cover pool).
 
