@@ -354,38 +354,38 @@ struct PhoneSurface {
     ~PhoneSurface() { destroy(); }
 };
 
-// ---- Vice City Palette Constants ----
+// ---- High-Contrast Vice City OLED Palette ----
 namespace vc {
-    inline Color BgTop()      { return Color(255,  24,  14,  46); } // Vice twilight violet
-    inline Color BgMid()      { return Color(255,  13,  11,  25); } // Midnight plum
-    inline Color BgBot()      { return Color(255,   9,   9,  17); } // Deep Vice night
-    inline Color StatusBg()   { return Color(255,  17,  11,  34); }
+    inline Color BgTop()      { return Color(255,   8,   6,  16); } // Deep OLED Vice night
+    inline Color BgMid()      { return Color(255,   5,   5,  11); }
+    inline Color BgBot()      { return Color(255,   4,   4,   9); }
+    inline Color StatusBg()   { return Color(255,   9,   7,  18); }
 
-    inline Color Pink()       { return Color(255, 255,  62, 157); } // Vice Sunset Pink
-    inline Color Coral()      { return Color(255, 255, 118,  98); } // Sunset Coral
-    inline Color Cyan()       { return Color(255,  44, 230, 245); } // Miami Aqua / Cyan
-    inline Color CyanBright() { return Color(255, 116, 242, 255); }
-    inline Color PinkSoft()   { return Color(255, 255, 140, 202); }
-    inline Color Amber()      { return Color(255, 255, 196, 118); } // Warm sunset gold
+    inline Color Pink()       { return Color(255, 255,  46, 151); } // Vivid Hot Vice Pink
+    inline Color Coral()      { return Color(255, 255,  96,  92); } // Bright Sunset Coral
+    inline Color Cyan()       { return Color(255,   0, 240, 255); } // Electric Miami Cyan
+    inline Color CyanBright() { return Color(255, 132, 248, 255); }
+    inline Color PinkSoft()   { return Color(255, 255, 156, 212); }
+    inline Color Amber()      { return Color(255, 255, 210, 110); } // High-contrast sunset gold
 
-    inline Color Card()       { return Color(255,  23,  19,  40); }
-    inline Color CardAlt()    { return Color(255,  31,  25,  54); }
-    inline Color FocusBg()    { return Color(255,  38,  26,  68); }
-    inline Color DockBg()     { return Color(255,  20,  16,  36); }
-    inline Color Border()     { return Color(255,  58,  48,  92); }
-    inline Color BorderSub()  { return Color(255,  42,  35,  68); }
+    inline Color Card()       { return Color(255,  18,  17,  29); }
+    inline Color CardAlt()    { return Color(255,  27,  23,  46); }
+    inline Color FocusBg()    { return Color(255,  32,  20,  58); }
+    inline Color DockBg()     { return Color(255,  15,  14,  25); }
+    inline Color Border()     { return Color(255,  72,  64, 112); }
+    inline Color BorderSub()  { return Color(255,  48,  43,  78); }
 
-    inline Color PillCyanBg() { return Color(255,  18,  60,  78); }
-    inline Color PillPinkBg() { return Color(255,  76,  24,  60); }
-    inline Color PillDimBg()  { return Color(255,  32,  27,  52); }
-    inline Color WarnBg()     { return Color(255, 186,  46,  80); }
-    inline Color WarnCard()   { return Color(255,  64,  22,  42); }
-    inline Color DelBg()      { return Color(255, 146,  38,  66); }
+    inline Color PillCyanBg() { return Color(255,   8,  68,  88); }
+    inline Color PillPinkBg() { return Color(255,  92,  18,  64); }
+    inline Color PillDimBg()  { return Color(255,  34,  30,  54); }
+    inline Color WarnBg()     { return Color(255, 214,  44,  78); }
+    inline Color WarnCard()   { return Color(255,  76,  20,  42); }
+    inline Color DelBg()      { return Color(255, 184,  36,  68); }
 
-    inline Color White()      { return Color(255, 252, 250, 255); }
-    inline Color Sub()        { return Color(255, 196, 190, 224); }
-    inline Color Dim()        { return Color(255, 144, 138, 178); }
-    inline Color DarkInk()    { return Color(255,  12,   9,  22); }
+    inline Color White()      { return Color(255, 255, 255, 255); }
+    inline Color Sub()        { return Color(255, 224, 220, 244); }
+    inline Color Dim()        { return Color(255, 178, 172, 210); }
+    inline Color DarkInk()    { return Color(255,   6,   5,  12); }
 }
 
 // ---- Drawing helpers ----
@@ -959,36 +959,50 @@ struct KeycapItem {
     const wchar_t* label;
 };
 
-void draw_keycap_row(Graphics& g, const Font& font, const StringFormat& sf_c,
-                     float screen_w, float y, const KeycapItem* items, size_t count) {
+void draw_keycap_grid_row(Graphics& g, const Font& font, const StringFormat& sf_c,
+                          float x0, float w, float y, const KeycapItem* items, size_t count, bool primary_row) {
+    if (count == 0) return;
     StringFormat sf_nw;
     sf_nw.SetAlignment(StringAlignmentNear);
     sf_nw.SetLineAlignment(StringAlignmentCenter);
     sf_nw.SetFormatFlags(StringFormatFlagsNoWrap);
 
-    float kws[6]{}, lws[6]{};
-    float total_w = 0.0f;
-    const float gap_item = 10.0f;
-    const float gap_lbl  = 5.0f;
-    for (size_t i = 0; i < count && i < 6; ++i) {
+    const float cell_w = w / static_cast<float>(count);
+    const float key_h = 20.0f;
+    const float gap_lbl = 5.0f;
+
+    SolidBrush brKPrimary(vc::DarkInk());
+    SolidBrush brKSecondary(vc::White());
+    SolidBrush brLPrimary(vc::White());
+    SolidBrush brLSecondary(vc::Sub());
+
+    for (size_t i = 0; i < count; ++i) {
         RectF kb{}, lb{};
         g.MeasureString(items[i].key,   -1, &font, PointF(0.0f, 0.0f), &sf_nw, &kb);
         g.MeasureString(items[i].label, -1, &font, PointF(0.0f, 0.0f), &sf_nw, &lb);
-        kws[i] = std::max(26.0f, std::ceil(kb.Width) + 12.0f);
-        lws[i] = std::ceil(lb.Width) + 3.0f;
-        total_w += kws[i] + gap_lbl + lws[i];
-        if (i + 1 < count) total_w += gap_item;
-    }
+        float kw = std::max(24.0f, std::ceil(kb.Width) + 10.0f);
+        float lw = std::ceil(lb.Width) + 2.0f;
+        float item_w = kw + gap_lbl + lw;
+        float cx0 = x0 + static_cast<float>(i) * cell_w;
+        float ix = cx0 + std::max(0.0f, (cell_w - item_w) * 0.5f);
 
-    float x = std::max(10.0f, (screen_w - total_w) * 0.5f);
-    SolidBrush brK(vc::White());
-    SolidBrush brL(vc::Sub());
-    for (size_t i = 0; i < count && i < 6; ++i) {
-        fill_rrect(g, Color(255, 34, 28, 60), x, y + 1.0f, kws[i], 22.0f, 6.0f);
-        draw_rrect(g, Color(210, 96, 82, 152), 1.2f, x, y + 1.0f, kws[i], 22.0f, 6.0f);
-        g.DrawString(items[i].key,   -1, &font, RectF(x, y, kws[i], 24.0f), &sf_c, &brK);
-        g.DrawString(items[i].label, -1, &font, RectF(x + kws[i] + gap_lbl, y, lws[i] + 4.0f, 24.0f), &sf_nw, &brL);
-        x += kws[i] + gap_lbl + lws[i] + gap_item;
+        if (primary_row) {
+            fill_rrect(g, Color(255, 246, 244, 255), ix, y + 1.0f, kw, key_h, 5.0f);
+            g.DrawString(items[i].key,   -1, &font, RectF(ix, y, kw, key_h + 2.0f), &sf_c, &brKPrimary);
+            g.DrawString(items[i].label, -1, &font, RectF(ix + kw + gap_lbl, y, lw + 4.0f, key_h + 2.0f), &sf_nw, &brLPrimary);
+        } else {
+            fill_rrect(g, Color(255, 34, 30, 56), ix, y + 1.0f, kw, key_h, 5.0f);
+            draw_rrect(g, Color(220, 110, 98, 168), 1.1f, ix, y + 1.0f, kw, key_h, 5.0f);
+            g.DrawString(items[i].key,   -1, &font, RectF(ix, y, kw, key_h + 2.0f), &sf_c, &brKSecondary);
+            g.DrawString(items[i].label, -1, &font, RectF(ix + kw + gap_lbl, y, lw + 4.0f, key_h + 2.0f), &sf_nw, &brLSecondary);
+        }
+
+        // Subtle vertical divider between columns
+        if (i + 1 < count) {
+            Pen divP(Color(95, 96, 86, 148), 1.0f);
+            float dx = cx0 + cell_w;
+            g.DrawLine(&divP, dx, y + 4.0f, dx, y + key_h - 2.0f);
+        }
     }
 }
 
@@ -1004,28 +1018,23 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
-    // 1. Deep Vice twilight-to-midnight vertical canvas
+    // 1. High-Contrast OLED Vice Night Canvas
     {
-        LinearGradientBrush bgTop(PointF(0.0f, 0.0f), PointF(0.0f, 440.0f), vc::BgTop(), vc::BgMid());
-        g.FillRectangle(&bgTop, 0.0f, 0.0f, W, 440.0f);
-        LinearGradientBrush bgBot(PointF(0.0f, 440.0f), PointF(0.0f, H), vc::BgMid(), vc::BgBot());
-        g.FillRectangle(&bgBot, 0.0f, 440.0f, W, H - 440.0f);
-
-        // Subtle atmospheric Vice horizon glow behind header (restrained, high-contrast)
-        LinearGradientBrush glow(PointF(0.0f, 86.0f), PointF(W, 240.0f),
-                                 Color(34, 255, 62, 157), Color(24, 44, 230, 245));
-        g.FillRectangle(&glow, 0.0f, 86.0f, W, 154.0f);
+        LinearGradientBrush bgTop(PointF(0.0f, 0.0f), PointF(0.0f, 360.0f), vc::BgTop(), vc::BgMid());
+        g.FillRectangle(&bgTop, 0.0f, 0.0f, W, 360.0f);
+        SolidBrush bgBot(vc::BgBot());
+        g.FillRectangle(&bgBot, 0.0f, 360.0f, W, H - 360.0f);
     }
 
-    // 2. Top status-bar backing + signature Vice Sunset Pink->Coral->Cyan hairline
+    // 2. Compact Top Status-Bar Backing (tight edges around native clock/weather) + Vice Hairline
     {
         SolidBrush brStatus(vc::StatusBg());
-        g.FillRectangle(&brStatus, 0.0f, 0.0f, W, 86.0f);
-        LinearGradientBrush lineBr(PointF(0.0f, 85.0f), PointF(W, 85.0f), vc::Pink(), vc::Cyan());
+        g.FillRectangle(&brStatus, 0.0f, 0.0f, W, 62.0f);
+        LinearGradientBrush lineBr(PointF(0.0f, 61.0f), PointF(W, 61.0f), vc::Pink(), vc::Cyan());
         Color stops[3] = { vc::Pink(), vc::Coral(), vc::Cyan() };
         REAL  pos[3]   = { 0.0f, 0.45f, 1.0f };
         lineBr.SetInterpolationColors(stops, pos, 3);
-        g.FillRectangle(&lineBr, 0.0f, 84.5f, W, 2.2f);
+        g.FillRectangle(&lineBr, 0.0f, 60.5f, W, 2.2f);
     }
 
     Font& f_hdr  = *gc.f_hdr;
@@ -1044,38 +1053,16 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
                brCyan(vc::Cyan()), brCyanBright(vc::CyanBright()),
                brWarn(vc::Amber()), brDark(vc::DarkInk());
 
-    const float mx = 20.0f;
-    const float mw = W - mx * 2.0f; // 472 px
+    const float mx = 16.0f;
+    const float mw = W - mx * 2.0f; // 480 px
     const bool actively_playing = snap.now.playing && !snap.now.paused && !snap.now.no_headphones_blocked;
     const int eq_phase = static_cast<int>(snap.now.elapsed_sec);
 
-    // ---- Header (y = 95) ----
-    const float hy = 95.0f;
-    draw_headphone_logo(g, mx, hy + 1.0f, 40.0f);
-    g.DrawString(L"Music", -1, &f_hdr, RectF(mx + 50.0f, hy - 1.0f, 145.0f, 44.0f), &sf_l, &brW);
-
-    if (snap.now.in_vehicle) {
-        const float bw = 104.0f;
-        const float bx = mx + mw - bw;
-        fill_rrect(g, vc::Cyan(), bx, hy + 6.0f, bw, 30.0f, 15.0f);
-        g.DrawString(L"IN CAR", -1, &f_pill, RectF(bx, hy + 6.0f, bw, 30.0f), &sf_c, &brDark);
-    } else if (snap.now.headphones_equipped) {
-        const float bw = 148.0f;
-        const float bx = mx + mw - bw;
-        fill_rrect_grad(g, vc::Pink(), vc::Coral(), bx, hy + 6.0f, bw, 30.0f, 15.0f);
-        g.DrawString(L"HEADPHONES", -1, &f_pill, RectF(bx, hy + 6.0f, bw, 30.0f), &sf_c, &brW);
-    } else {
-        const float bw = 166.0f;
-        const float bx = mx + mw - bw;
-        fill_rrect(g, vc::WarnBg(), bx, hy + 6.0f, bw, 30.0f, 15.0f);
-        g.DrawString(L"NO HEADPHONES", -1, &f_pill, RectF(bx, hy + 6.0f, bw, 30.0f), &sf_c, &brW);
-    }
-
-    // ---- Unified Segmented Tab Bar (y = 148) ----
-    const float ty = 148.0f;
-    const float th = 44.0f;
-    fill_rrect(g, Color(255, 20, 16, 38), mx, ty, mw, th, 22.0f);
-    draw_rrect(g, vc::Border(), 1.3f, mx, ty, mw, th, 22.0f);
+    // ---- Unified Segmented Tab Bar directly below status bar (y = 72) — maximum content space! ----
+    const float ty = 72.0f;
+    const float th = 42.0f;
+    fill_rrect(g, vc::Card(), mx, ty, mw, th, 21.0f);
+    draw_rrect(g, vc::Border(), 1.5f, mx, ty, mw, th, 21.0f);
 
     const float pad_seg = 4.0f;
     const float seg_w = (mw - pad_seg * 2.0f) / 3.0f;
@@ -1087,18 +1074,18 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
         float tx = mx + pad_seg + i * seg_w;
         bool sel = (st.tab == i);
         if (sel) {
-            fill_rrect_grad(g, vc::Pink(), vc::Coral(), tx, ty + pad_seg, seg_w, th - pad_seg * 2.0f, 18.0f);
+            fill_rrect_grad(g, vc::Pink(), vc::Coral(), tx, ty + pad_seg, seg_w, th - pad_seg * 2.0f, 17.0f);
         }
         g.DrawString(tnames[i].c_str(), -1, &f_tab,
                      RectF(tx, ty + pad_seg, seg_w, th - pad_seg * 2.0f), &sf_c, sel ? &brW : &brSub);
     }
 
-    // ---- Content Area Bounds ----
-    float cy = 204.0f;
+    // ---- Content Area Bounds (expanded by ~76px!) ----
+    float cy = 124.0f;
     const bool show_no_hp = snap.now.no_headphones_blocked;
-    const float card_h = show_no_hp ? 224.0f : 192.0f;
-    const float fy = 940.0f - card_h;
-    const float content_bottom = fy - 12.0f;
+    const float card_h = show_no_hp ? 218.0f : 188.0f;
+    const float fy = 934.0f - card_h;
+    const float content_bottom = fy - 10.0f;
 
     auto is_track_playing = [&](const std::string& vid) -> bool {
         return snap.now.has_track && !vid.empty() && snap.now.track.video_id == vid;
@@ -1546,45 +1533,60 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
         g.DrawString(st.toast_text.c_str(), -1, &f_pill, RectF(tx_pill, ty_pill, tw_pill, th_pill), &sf_c, &brW);
     }
 
-    // ---- Vice City Now Playing Dock ----
-    fill_rrect(g, vc::DockBg(), mx - 4.0f, fy, mw + 8.0f, card_h, 22.0f);
-    draw_rrect(g, show_no_hp ? vc::WarnBg() : vc::Border(), 1.6f, mx - 4.0f, fy, mw + 8.0f, card_h, 22.0f);
+    // ---- High-Contrast Vice City Now Playing Dock ----
+    fill_rrect(g, vc::DockBg(), mx, fy, mw, card_h, 20.0f);
+    draw_rrect(g, show_no_hp ? vc::WarnBg() : vc::Border(), 1.8f, mx, fy, mw, card_h, 20.0f);
 
     const float fx = mx + 14.0f;
     const float fw = mw - 28.0f;
-    float ny = fy + 12.0f;
+    float ny = fy + 11.0f;
 
     if (show_no_hp) {
-        fill_rrect(g, vc::WarnCard(), fx - 4.0f, ny, fw + 8.0f, 28.0f, 10.0f);
+        fill_rrect(g, vc::WarnCard(), fx - 2.0f, ny, fw + 4.0f, 26.0f, 9.0f);
+        draw_rrect(g, vc::WarnBg(), 1.2f, fx - 2.0f, ny, fw + 4.0f, 26.0f, 9.0f);
         g.DrawString(L"Equip headphones or use car radio to listen",
-                     -1, &f_key, RectF(fx, ny, fw, 28.0f), &sf_c, &brWarn);
-        ny += 34.0f;
+                     -1, &f_key, RectF(fx, ny, fw, 26.0f), &sf_c, &brWarn);
+        ny += 32.0f;
     }
 
-    // Title + queue position counter
-    std::wstring np_title = snap.now.has_track ? trunc_w(snap.now.track.title, 22) : L"Nothing playing";
+    // Title + compact output mode pill + queue position
+    float badge_w = 0.0f;
+    if (snap.now.in_vehicle) {
+        badge_w = 78.0f;
+        fill_rrect(g, vc::Cyan(), fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f, 12.0f);
+        g.DrawString(L"IN CAR", -1, &f_key, RectF(fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f), &sf_c, &brDark);
+    } else if (snap.now.headphones_equipped) {
+        badge_w = 114.0f;
+        fill_rrect_grad(g, vc::Pink(), vc::Coral(), fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f, 12.0f);
+        g.DrawString(L"HEADPHONES", -1, &f_key, RectF(fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f), &sf_c, &brW);
+    } else {
+        badge_w = 132.0f;
+        fill_rrect(g, vc::WarnBg(), fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f, 12.0f);
+        g.DrawString(L"NO HEADPHONES", -1, &f_key, RectF(fx + fw - badge_w, ny + 1.0f, badge_w, 24.0f), &sf_c, &brW);
+    }
+
+    std::wstring np_title = snap.now.has_track ? trunc_w(snap.now.track.title, 20) : L"Nothing playing";
     std::wstring np_sub;
     SolidBrush* sub_br = &brSub;
     if (!snap.now.status_note.empty()) {
-        np_sub = trunc_w(snap.now.status_note, 31);
+        np_sub = trunc_w(snap.now.status_note, 28);
         if (snap.now.loading) sub_br = &brCyanBright;
     } else if (snap.now.has_track) {
-        np_sub = trunc_w(snap.now.track.artist, 31);
+        np_sub = trunc_w(snap.now.track.artist, 28);
     } else {
         np_sub = show_no_hp ? L"Equip headphones or tune car radio" : L"Search a song or play a playlist";
     }
 
-    float title_w = fw - (snap.now.queue_size > 0 ? 74.0f : 0.0f);
-    g.DrawString(np_title.c_str(), -1, &f_row, RectF(fx, ny, title_w, 26.0f), &sf_l, &brW);
-    g.DrawString(np_sub.c_str(),   -1, &f_sub, RectF(fx, ny + 26.0f, fw, 22.0f), &sf_l, sub_br);
+    g.DrawString(np_title.c_str(), -1, &f_row, RectF(fx, ny, fw - badge_w - 8.0f, 26.0f), &sf_l, &brW);
+    g.DrawString(np_sub.c_str(),   -1, &f_sub, RectF(fx, ny + 26.0f, fw - 66.0f, 22.0f), &sf_l, sub_br);
 
     if (snap.now.queue_size > 0) {
         std::wstring qpos = std::to_wstring(snap.now.queue_pos + 1) + L"/" + std::to_wstring(snap.now.queue_size);
-        g.DrawString(qpos.c_str(), -1, &f_pill, RectF(fx + fw - 68.0f, ny + 1.0f, 68.0f, 24.0f), &sf_r, &brPinkSoft);
+        g.DrawString(qpos.c_str(), -1, &f_pill, RectF(fx + fw - 64.0f, ny + 26.0f, 64.0f, 22.0f), &sf_r, &brPinkSoft);
     }
 
     // Vice Sunset -> Miami Cyan Progress Bar
-    const float pby = ny + 59.0f;
+    const float pby = ny + 58.0f;
     const float time_w = 54.0f;
     const float pbx = fx + time_w;
     const float pbw = fw - time_w * 2.0f;
@@ -1645,59 +1647,73 @@ void render_phone_screen(HDC dc, PhoneGdiCache& gc, PhoneAppState& st, const Pho
     std::wstring vpct = std::to_wstring(static_cast<int>(std::lround(snap.now.volume * 100.0f))) + L"%";
     g.DrawString(vpct.c_str(), -1, &f_pill, RectF(fx + fw - 58.0f, vy, 58.0f, 25.0f), &sf_r, &brW);
 
-    // ---- Context-Aware Clean Keybind Footer (y = 948 .. 1004) ----
+    // ---- Organized Structured Keybind Dock (y = 942 .. 1006) ----
+    const float kb_y = 942.0f;
+    const float kb_h = 62.0f;
+    fill_rrect(g, vc::Card(), mx, kb_y, mw, kb_h, 14.0f);
+    draw_rrect(g, vc::BorderSub(), 1.3f, mx, kb_y, mw, kb_h, 14.0f);
+
     if (st.typing_search || st.typing_new_pl) {
         const KeycapItem keys[] = {
-            { L"TYPE",  L"TEXT" },
-            { L"ENTER", L"DONE" },
-            { L"DEL",   L"CLEAR" },
-            { L"ESC",   L"CANCEL" },
+            { L"TYPE",  L"Text" },
+            { L"ENTER", L"Done" },
+            { L"DEL",   L"Clear" },
+            { L"ESC",   L"Cancel" },
         };
-        draw_keycap_row(g, f_key, sf_c, W, 954.0f, keys, std::size(keys));
+        draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 20.0f, keys, std::size(keys), true);
     } else {
         if (st.tab == 0 && st.focus == 0) {
-            const KeycapItem keys[] = {
-                { L"ENTER", L"TYPE" },
-                { L"W/S",   L"MOVE" },
-                { L"A/D",   L"TABS" },
-                { L"ESC",   L"EXIT" },
+            const KeycapItem row1[] = {
+                { L"ENTER", L"Type" },
+                { L"W/S",   L"Move" },
+                { L"A/D",   L"Tabs" },
+                { L"ESC",   L"Exit" },
             };
-            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
+            draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 6.0f, row1, std::size(row1), true);
         } else if (st.tab == 2) {
-            const KeycapItem keys[] = {
-                { L"ENTER", L"PLAY" },
-                { L"DEL/X", L"REMOVE" },
-                { L"A/D",   L"TABS" },
-                { L"ESC",   L"EXIT" },
+            const KeycapItem row1[] = {
+                { L"ENTER", L"Play" },
+                { L"DEL",   L"Remove" },
+                { L"A/D",   L"Tabs" },
+                { L"ESC",   L"Exit" },
             };
-            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
+            draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 6.0f, row1, std::size(row1), true);
         } else if (st.tab == 1 && st.open_playlist_idx < 0) {
-            const KeycapItem keys[] = {
-                { L"ENTER", L"OPEN" },
-                { L"TAB",   L"PLAY" },
-                { L"A/D",   L"TABS" },
-                { L"ESC",   L"EXIT" },
+            const KeycapItem row1[] = {
+                { L"ENTER", L"Open" },
+                { L"TAB",   L"Play" },
+                { L"A/D",   L"Tabs" },
+                { L"ESC",   L"Exit" },
             };
-            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
+            draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 6.0f, row1, std::size(row1), true);
         } else if (st.tab == 1 && st.open_playlist_idx >= 0) {
-            const KeycapItem keys[] = {
-                { L"ENTER", L"PLAY" },
-                { L"Q",     L"+QUEUE" },
-                { L"DEL/X", L"DEL" },
-                { L"ESC",   L"BACK" },
+            const KeycapItem row1[] = {
+                { L"ENTER", L"Play" },
+                { L"Q",     L"Queue" },
+                { L"DEL",   L"Remove" },
+                { L"ESC",   L"Back" },
             };
-            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
+            draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 6.0f, row1, std::size(row1), true);
         } else {
-            const KeycapItem keys[] = {
-                { L"ENTER", L"PLAY" },
-                { L"Q",     L"+QUEUE" },
-                { L"TAB",   L"+LIST" },
-                { L"ESC",   L"BACK" },
+            const KeycapItem row1[] = {
+                { L"ENTER", L"Play" },
+                { L"Q",     L"Queue" },
+                { L"TAB",   L"Save" },
+                { L"ESC",   L"Back" },
             };
-            draw_keycap_row(g, f_key, sf_c, W, 948.0f, keys, std::size(keys));
+            draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 6.0f, row1, std::size(row1), true);
         }
-        g.DrawString(L"SPACE PAUSE  \x00B7  [ / ] SKIP  \x00B7  - / = VOL  \x00B7  SCROLL",
-                     -1, &f_key, RectF(8.0f, 978.0f, W - 16.0f, 22.0f), &sf_c, &brDim);
+
+        // Clean hairline separating action controls & playback controls
+        Pen kbDiv(Color(95, 96, 86, 148), 1.0f);
+        g.DrawLine(&kbDiv, mx + 12.0f, kb_y + 31.0f, mx + mw - 12.0f, kb_y + 31.0f);
+
+        const KeycapItem row2[] = {
+            { L"SPACE", L"Pause" },
+            { L"[ / ]", L"Skip" },
+            { L"- / =", L"Volume" },
+        };
+        draw_keycap_grid_row(g, f_key, sf_c, mx + 6.0f, mw - 12.0f, kb_y + 35.0f, row2, std::size(row2), false);
     }
 }
 
