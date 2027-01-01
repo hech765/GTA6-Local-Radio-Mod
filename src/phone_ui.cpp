@@ -1375,6 +1375,8 @@ void PhoneUi::ui_thread_main() {
             install_game_subclass(game_hwnd);
             g_app_open_hook.store(true, std::memory_order_release);
             g_esc_pressed.store(false, std::memory_order_release);
+            // Drain any stale phone-back events left over from a previous close
+            while (engine::consume_phone_music_back()) {}
             st.reset_for_open();
             clear_typing_queues();
 
@@ -1524,6 +1526,7 @@ void PhoneUi::ui_thread_main() {
             if (back) {
                 if (st.handle_back(music_)) {
                     app_open_.store(false, std::memory_order_release);
+                    while (engine::consume_phone_music_back()) {}
                     continue;
                 }
                 input_dirty = true;

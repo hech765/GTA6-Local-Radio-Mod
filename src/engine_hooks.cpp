@@ -1263,10 +1263,16 @@ uint8_t __stdcall phone_event_peek_hook(uint32_t channel, void* ev_ptr) {
         if (image) disable_gameplay_controls_on_game_thread(image);
     }
     if (!present || !ev_ptr) {
-        if (!present && (screen_on || g_phone_focus_active.load(std::memory_order_relaxed))) {
-            std::lock_guard<std::mutex> lk(g_phone_mu);
-            g_phone_focus.last_accept_rec = nullptr;
-            g_phone_focus.last_back_rec = nullptr;
+        if (!present) {
+            // Always clear accept/back dedup pointers when the event queue drains so an immediate
+            // reopen on the same event slot is never dropped as a duplicate.
+            if (g_phone_focus.last_accept_rec != nullptr || g_phone_focus.last_back_rec != nullptr) {
+                std::lock_guard<std::mutex> lk(g_phone_mu);
+                g_phone_focus.last_accept_rec = nullptr;
+                g_phone_focus.last_accept_idx = 0xFFFFFFFFu;
+                g_phone_focus.last_back_rec = nullptr;
+                g_phone_focus.last_back_idx = 0xFFFFFFFFu;
+            }
         }
         return present;
     }
@@ -1309,9 +1315,12 @@ uint8_t __stdcall phone_event_peek_hook(uint32_t channel, void* ev_ptr) {
         return present;
     }
 
-    // Fast path: only resolve home when an event can actually affect our Music tile focus or launch
+    // Fast path: only resolve home when an event can actually affect our Music tile focus or launch.
+    // Also check Accept (0xB841988C / 0xE15DE0A1) even if focus_now was cleared during a recent close,
+    // because GTA VI keeps the cursor on our Music tile without re-emitting Focus Gained.
     const bool focus_now = g_phone_focus_active.load(std::memory_order_acquire);
-    const bool relevant = focus_now || (type == 0x984750E7u && param == kPhoneMusicAppId);
+    const bool is_accept = (type == 0xB841988Cu && param == 0xE15DE0A1u);
+    const bool relevant = focus_now || is_accept || (type == 0x984750E7u && param == kPhoneMusicAppId);
     if (!relevant) return present;
 
     uintptr_t image = g_image.load(std::memory_order_relaxed);
@@ -1326,10 +1335,17 @@ uint8_t __stdcall phone_event_peek_hook(uint32_t channel, void* ev_ptr) {
     }
 
     // Launch (Accept / Enter / Controller A) while our Music tile is focused!
-    if (type == 0xB841988Cu && param == 0xE15DE0A1u) {
+    if (is_accept) {
+        const bool label_is_music = mem_readable(static_cast<uintptr_t>(home + 0x44u), 0x50) &&
+                                    rd(static_cast<uintptr_t>(home + 0x44u)) == kPhoneMusicLabelKey &&
+                                    rb(static_cast<uintptr_t>(home + 0x90u)) == 1u;
         bool launch = false;
         {
             std::lock_guard<std::mutex> lk(g_phone_mu);
+            if (!g_phone_focus.active && label_is_music) {
+                g_phone_focus.active = true;
+                g_phone_focus_active.store(true, std::memory_order_release);
+            }
             if (g_phone_focus.active) {
                 bool dup = (g_phone_focus.last_accept_rec == ev_ptr && g_phone_focus.last_accept_idx == idx);
                 if (!dup) {
@@ -3005,9 +3021,13 @@ void apply_phone_screen_on_game_thread(uintptr_t image) {
             {
                 std::lock_guard<std::mutex> lk(g_phone_mu);
                 g_phone_focus.active = false;
+                g_phone_focus.last_accept_rec = nullptr;
+                g_phone_focus.last_accept_idx = 0xFFFFFFFFu;
                 g_phone_focus.last_back_rec = nullptr;
+                g_phone_focus.last_back_idx = 0xFFFFFFFFu;
             }
             g_phone_focus_active.store(false, std::memory_order_release);
+            g_phone_back_presses.store(0, std::memory_order_release);
             g_phone_saved_valid = true;
             g_phone_screen_active.store(true, std::memory_order_release);
             hide_phone_reminders_widget_on_game_thread(image);
@@ -3070,7 +3090,21 @@ void apply_phone_screen_on_game_thread(uintptr_t image) {
         wb(static_cast<uintptr_t>(home + 0x40u), g_phone_saved_enable_inputs);
         phone_notify_field(image, home + 0x40u, true);
         restore_phone_reminders_widget_on_game_thread();
-        Logger::write("phone-screen: restored 3D phone home screen");
+
+        // Clear stale dedup pointers and preserve Music tile focus if the home screen
+        // is still highlighting our Music tile so immediate reopening works on the first press.
+        const bool still_on_music = (g_phone_saved_show_name == 1u &&
+                                     rd(static_cast<uintptr_t>(home + 0x44u)) == kPhoneMusicLabelKey);
+        {
+            std::lock_guard<std::mutex> lk(g_phone_mu);
+            g_phone_focus.active = still_on_music;
+            g_phone_focus.last_accept_rec = nullptr;
+            g_phone_focus.last_accept_idx = 0xFFFFFFFFu;
+            g_phone_focus.last_back_rec = nullptr;
+            g_phone_focus.last_back_idx = 0xFFFFFFFFu;
+        }
+        g_phone_focus_active.store(still_on_music, std::memory_order_release);
+        Logger::write("phone-screen: restored 3D phone home screen (music_focus=%d)", still_on_music ? 1 : 0);
     } else {
         g_hidden_rem_widget.store(0, std::memory_order_release);
     }
