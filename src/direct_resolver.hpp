@@ -121,6 +121,16 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
                                  const std::atomic<bool>& running,
                                  std::string* out_err = nullptr);
 
+// Fast-start progressive preview: calls YouTube InnerTube IOS /player directly in C++ WinHTTP
+// (~250-500 ms, zero yt-dlp/Deno spawn) and downloads up to the first 1 MiB (~60s of 128 kbps AAC)
+// of itag 140 into `out_preview_path` (defragmented in-place to a playable .m4a).
+// Sets `out_is_complete = true` if the entire track fit inside the 1 MiB fast fetch.
+bool download_youtube_preview_fast(const std::string& video_id,
+                                   const std::filesystem::path& out_preview_path,
+                                   const std::atomic<bool>& running,
+                                   bool& out_is_complete,
+                                   std::string* out_err = nullptr);
+
 // Download audio for a strictly validated 11-character YouTube video ID using yt-dlp.exe
 // launched directly via CreateProcessW (CREATE_NO_WINDOW, never cmd /c).
 // Writes to `<output_stem_path>.<ext>`, sets `out_downloaded_file` to the verified non-empty file.

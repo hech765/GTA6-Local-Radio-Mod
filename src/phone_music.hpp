@@ -33,6 +33,7 @@ struct PhoneNowPlaying {
     bool playing = false;
     bool paused = false;
     bool loading = false;
+    bool is_preview = false;
     bool car_handoff = false;
     bool in_vehicle = false;
     bool headphones_equipped = false;
@@ -145,6 +146,8 @@ private:
     void request_download_locked(const PhoneTrack& tr);
     void evict_cache_lru();
     std::filesystem::path cached_audio_path(const std::string& video_id) const;
+    std::filesystem::path preview_audio_path(const std::string& video_id) const;
+    std::filesystem::path playable_audio_path(const std::string& video_id, bool* out_is_preview = nullptr) const;
 
     void search_loop();
     void download_loop();
@@ -209,6 +212,7 @@ private:
     std::unordered_map<std::string, std::string> dl_failed_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> dl_active_ok_{true};
     std::atomic<uint64_t> revision_{1};
     std::atomic<uint64_t> user_play_seq_{0};
     std::thread search_thread_;

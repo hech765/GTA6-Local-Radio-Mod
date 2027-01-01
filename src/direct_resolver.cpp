@@ -1,3 +1,4 @@
+#include "audio_decoder.hpp"
 #include "common.hpp"
 #include "direct_resolver.hpp"
 #include "http_client.hpp"
@@ -2895,6 +2896,123 @@ bool resolve_plex_direct(const std::string& url,
     }
     if (out.title.empty()) out.title = out.tracks[0].title;
     if (out.cover_url.empty()) out.cover_url = out.tracks[0].cover_url;
+    return true;
+}
+
+bool download_youtube_preview_fast(const std::string& video_id,
+                                   const std::filesystem::path& out_preview_path,
+                                   const std::atomic<bool>& running,
+                                   bool& out_is_complete,
+                                   std::string* out_err) {
+    out_is_complete = false;
+    if (!is_valid_youtube_video_id(video_id)) {
+        set_err(out_err, "invalid YouTube video ID");
+        return false;
+    }
+    if (!running.load(std::memory_order_relaxed)) {
+        set_err(out_err, "aborted");
+        return false;
+    }
+
+    static constexpr const char* kIosUa =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+    std::string payload =
+        "{\"videoId\":\"" + video_id +
+        "\",\"contentCheckOk\":true,\"racyCheckOk\":true,"
+        "\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\","
+        "\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\","
+        "\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+
+    std::string headers =
+        std::string("User-Agent: ") + kIosUa + "\r\n"
+        "Content-Type: application/json\r\n"
+        "X-YouTube-Client-Name: 5\r\n"
+        "X-YouTube-Client-Version: 20.10.4\r\n";
+
+    auto resp = http::request("POST",
+                              "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                              payload, headers, 6000);
+    if (!resp.ok()) {
+        set_err(out_err, "InnerTube IOS player HTTP failed");
+        return false;
+    }
+
+    json::Value root;
+    if (!json::parse(resp.body, root) || !root.is_object()) {
+        set_err(out_err, "InnerTube IOS player JSON parse failed");
+        return false;
+    }
+
+    const auto* ps = root.get("playabilityStatus");
+    if (!ps || ps->get_str("status") != "OK") {
+        set_err(out_err, "InnerTube IOS playability not OK");
+        return false;
+    }
+
+    const auto* sd = root.get("streamingData");
+    const auto* af = sd ? sd->get("adaptiveFormats") : nullptr;
+    if (!af || !af->is_array()) {
+        set_err(out_err, "InnerTube IOS missing adaptiveFormats");
+        return false;
+    }
+
+    // Prefer itag 140 (128 kbps AAC M4A — universal Media Foundation support + fast fMP4 remux), fallback 139
+    std::string best_url;
+    uint64_t content_len = 0;
+    int best_rank = 0;
+    for (const auto& item : af->arr) {
+        if (!item.is_object()) continue;
+        int itag = static_cast<int>(item.get_num("itag", 0.0));
+        std::string u = item.get_str("url");
+        if (u.empty()) continue;
+        int rank = (itag == 140) ? 3 : ((itag == 139) ? 2 : 0);
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_url = std::move(u);
+            std::string cl = item.get_str("contentLength");
+            content_len = cl.empty() ? 0 : std::strtoull(cl.c_str(), nullptr, 10);
+        }
+    }
+    if (best_url.empty()) {
+        set_err(out_err, "InnerTube IOS returned no direct AAC URL");
+        return false;
+    }
+
+    // Download up to 1 MiB (~60-64 seconds of 128 kbps AAC) in one ranged GET (~300-600 ms)
+    constexpr uint64_t kFastChunkBytes = 1048576ULL;
+    uint64_t end_byte = (content_len > 0 && content_len < kFastChunkBytes)
+        ? (content_len - 1ULL)
+        : (kFastChunkBytes - 1ULL);
+
+    std::string dl_headers =
+        std::string("User-Agent: ") + kIosUa + "\r\n"
+        "Range: bytes=0-" + std::to_string(end_byte) + "\r\n";
+
+    std::string dl_err;
+    if (!http::download_to_file(best_url, out_preview_path, dl_headers, running, 10000, &dl_err)) {
+        set_err(out_err, dl_err.empty() ? "fast preview HTTP download failed" : dl_err);
+        return false;
+    }
+
+    std::error_code ec;
+    uint64_t got_bytes = std::filesystem::file_size(out_preview_path, ec);
+    if (ec || got_bytes < 4096) {
+        std::filesystem::remove(out_preview_path, ec);
+        set_err(out_err, "fast preview too small");
+        return false;
+    }
+
+    // Remux the DASH fMP4 fragments into a standard, instantly playable .m4a (~2 ms)
+    defragment_mp4_if_needed(out_preview_path);
+    got_bytes = std::filesystem::file_size(out_preview_path, ec);
+    if (ec || got_bytes < 2048) {
+        std::filesystem::remove(out_preview_path, ec);
+        set_err(out_err, "fast preview remux failed");
+        return false;
+    }
+
+    out_is_complete = (content_len > 0 && content_len <= kFastChunkBytes);
     return true;
 }
 

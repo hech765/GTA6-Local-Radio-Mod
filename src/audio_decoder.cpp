@@ -638,6 +638,7 @@ bool defragment_mp4_if_needed(const std::filesystem::path& path) {
     uint64_t total_sample_dur = 0;
 
     for (const auto& fp : frags) {
+        if (!fp.has_mdat) continue;
         uint64_t mpos = fp.moof.payload_off;
         uint64_t mend = fp.moof.offset + fp.moof.size;
         while (mpos + 8 <= mend) {

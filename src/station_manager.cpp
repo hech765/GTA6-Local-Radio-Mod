@@ -573,7 +573,13 @@ void StationManager::sync_phone_station_locked(bool force_reload) {
     bool track_changed = false;
     if (np.has_track && !np.cached_path.empty()) {
         bool same_file = (!st.tracks.empty() && paths_equal_ci(st.tracks[0].path, np.cached_path));
-        if (!same_file || last_phone_vid_ != np.track.video_id) {
+        bool currently_on_preview = (!st.tracks.empty() &&
+                                     st.tracks[0].path.filename().wstring().find(L".preview.") != std::wstring::npos);
+        // If car radio is actively playing this exact song's 60s preview and the full file just finished
+        // in the background, don't interrupt mid-song! Wait for preview EOF (or force_reload / unpause).
+        bool defer_upgrade = (!force_reload && !was_paused && active_idx_ == phone_station_idx_ &&
+                              currently_on_preview && !np.is_preview && last_phone_vid_ == np.track.video_id);
+        if (!defer_upgrade && (!same_file || last_phone_vid_ != np.track.video_id)) {
             st.tracks.clear();
             TrackItem item;
             item.path = np.cached_path;
@@ -1333,8 +1339,9 @@ void StationManager::decoder_loop() {
                 continue;
             }
 
+            const bool is_temp_preview = (track_path.filename().wstring().find(L".preview.") != std::wstring::npos);
             double dur = dec.duration_seconds();
-            {
+            if (!is_temp_preview && dur > 0.5) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (cur_station < static_cast<int>(stations_.size()) && cur_track < stations_[cur_station].tracks.size()) {
                     stations_[cur_station].tracks[cur_track].duration_sec = dur;
@@ -1397,10 +1404,10 @@ void StationManager::decoder_loop() {
                 }
             }
 
-            track_gain = cfg_.normalize_lufs
+            track_gain = (!is_temp_preview && cfg_.normalize_lufs)
                 ? loudness_.get_track_gain(track_path, tags.has_replaygain, tags.replaygain_db, cfg_.target_lufs)
                 : 1.0f;
-            loudness_.save();
+            if (!is_temp_preview) loudness_.save();
 
             // Bail out right away if user switched stations / skipped while LUFS scan ran
             {
@@ -1438,6 +1445,22 @@ void StationManager::decoder_loop() {
             dec.close();
             open_track = SIZE_MAX;
             if (cur_station == phone_station_idx_) {
+                // If we just finished playing a fast-start .preview.m4a, seamlessly upgrade to the full file!
+                const bool was_preview = (track_path.filename().wstring().find(L".preview.") != std::wstring::npos);
+                if (was_preview) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(track_path, rm_ec);
+                    auto np = phone_music_.now_playing();
+                    for (int w = 0; (np.is_preview || np.cached_path.empty()) && w < 60 && running_.load(std::memory_order_relaxed); ++w) {
+                        Sleep(100);
+                        np = phone_music_.now_playing();
+                    }
+                    if (!np.is_preview && !np.cached_path.empty()) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        sync_phone_station_locked(true);
+                        continue;
+                    }
+                }
                 phone_music_.notify_car_track_finished();
                 continue;
             }

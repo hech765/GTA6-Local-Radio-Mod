@@ -87,6 +87,14 @@ void PhoneMusic::initialize(const std::filesystem::path& mod_dir,
 
     std::error_code ec;
     std::filesystem::create_directories(cache_dir_, ec);
+    // Clean up any leftover temporary fast-start preview files from prior sessions
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir_, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::wstring fn = entry.path().filename().wstring();
+        if (fn.find(L".preview.") != std::wstring::npos) {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
     load_playlists();
     if (playlists_.empty()) {
         playlists_.push_back(PhonePlaylist{ "My Playlist", {} });
@@ -112,6 +120,7 @@ void PhoneMusic::start() {
 
 void PhoneMusic::stop() {
     if (!running_.exchange(false)) return;
+    dl_active_ok_.store(false, std::memory_order_release);
     search_cv_.notify_all();
     dl_cv_.notify_all();
     audio_cv_.notify_all();
@@ -130,6 +139,31 @@ std::filesystem::path PhoneMusic::cached_audio_path(const std::string& video_id)
             return p;
         }
     }
+    return {};
+}
+
+std::filesystem::path PhoneMusic::preview_audio_path(const std::string& video_id) const {
+    if (!is_valid_youtube_video_id(video_id)) return {};
+    std::error_code ec;
+    auto p = cache_dir_ / (utf8_to_wide(video_id) + L".preview.m4a");
+    if (std::filesystem::is_regular_file(p, ec) && std::filesystem::file_size(p, ec) > 0) {
+        return p;
+    }
+    return {};
+}
+
+std::filesystem::path PhoneMusic::playable_audio_path(const std::string& video_id, bool* out_is_preview) const {
+    auto full = cached_audio_path(video_id);
+    if (!full.empty()) {
+        if (out_is_preview) *out_is_preview = false;
+        return full;
+    }
+    auto prev = preview_audio_path(video_id);
+    if (!prev.empty()) {
+        if (out_is_preview) *out_is_preview = true;
+        return prev;
+    }
+    if (out_is_preview) *out_is_preview = false;
     return {};
 }
 
@@ -219,6 +253,10 @@ void PhoneMusic::request_download_locked(const PhoneTrack& tr) {
     if (!is_valid_youtube_video_id(tr.video_id)) return;
     if (!cached_audio_path(tr.video_id).empty()) return;
     dl_failed_.erase(tr.video_id);
+    // Preempt any in-flight yt-dlp/download for a DIFFERENT track so skipping starts the new track in <1.5s!
+    if (!loading_id_.empty() && loading_id_ != tr.video_id) {
+        dl_active_ok_.store(false, std::memory_order_release);
+    }
     for (auto it = dl_queue_.begin(); it != dl_queue_.end(); ++it) {
         if (it->track.video_id == tr.video_id) {
             DlJob moved = std::move(*it);
@@ -756,7 +794,7 @@ PhoneNowPlaying PhoneMusic::now_playing() const {
     if (!queue_.empty() && queue_pos_ < queue_.size()) {
         np.has_track = true;
         np.track = queue_[queue_pos_];
-        np.cached_path = cached_audio_path(np.track.video_id);
+        np.cached_path = playable_audio_path(np.track.video_id, &np.is_preview);
         np.loading = (np.playing && np.cached_path.empty() && dl_failed_.count(np.track.video_id) == 0);
         if (np.loading && np.status_note.empty()) {
             np.status_note = "Loading track...";
@@ -785,7 +823,7 @@ PhoneUiSnapshot PhoneMusic::ui_snapshot() const {
     if (!queue_.empty() && queue_pos_ < queue_.size()) {
         snap.now.has_track = true;
         snap.now.track = queue_[queue_pos_];
-        snap.now.cached_path = cached_audio_path(snap.now.track.video_id);
+        snap.now.cached_path = playable_audio_path(snap.now.track.video_id, &snap.now.is_preview);
         snap.now.loading = (snap.now.playing && snap.now.cached_path.empty() &&
                             dl_failed_.count(snap.now.track.video_id) == 0);
         if (snap.now.loading && snap.now.status_note.empty()) {
@@ -937,45 +975,113 @@ void PhoneMusic::download_loop() {
             djob = std::move(dl_queue_.front());
             dl_queue_.erase(dl_queue_.begin());
             loading_id_ = djob.track.video_id;
+            dl_active_ok_.store(running_.load(std::memory_order_relaxed), std::memory_order_release);
         }
         const PhoneTrack& job = djob.track;
 
         if (!cached_audio_path(job.video_id).empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            loading_id_.clear();
             audio_cv_.notify_one();
             continue;
         }
 
-        auto ytdlp = find_ytdlp_executable(configured_ytdlp_, mod_dir_);
-        if (ytdlp.empty()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            dl_failed_[job.video_id] = "yt-dlp missing (run installer)";
-            loading_id_.clear();
-            revision_.fetch_add(1, std::memory_order_release);
-            continue;
-        }
-
-        std::filesystem::path stem_path = cache_dir_ / utf8_to_wide(job.video_id);
+        const std::filesystem::path stem_path = cache_dir_ / utf8_to_wide(job.video_id);
+        const std::filesystem::path preview_path = cache_dir_ / (utf8_to_wide(job.video_id) + L".preview.m4a");
         std::filesystem::path downloaded_path;
         std::string dl_err;
+        bool preview_ready = !preview_audio_path(job.video_id).empty();
 
-        // Direct single-pass compact 128-160 kbps yt-dlp (+ cached JS player + skip HLS/DASH).
-        // Foreground track runs at NORMAL priority; background pre-cache runs at IDLE priority.
-        ULONGLONG t0 = GetTickCount64();
-        if (download_youtube_audio_ytdlp(ytdlp, job.video_id, stem_path, running_,
-                                         downloaded_path, &dl_err, /*high_priority=*/djob.high_priority)) {
-            defragment_mp4_if_needed(downloaded_path);
-            std::error_code sz_ec;
-            uint64_t fkb = std::filesystem::file_size(downloaded_path, sz_ec) / 1024;
-            Logger::write("phone: cached '%s' (%s, %llu KB in %llu ms)",
-                          job.title.c_str(), job.video_id.c_str(),
-                          static_cast<unsigned long long>(fkb),
-                          static_cast<unsigned long long>(GetTickCount64() - t0));
-        } else {
-            Logger::write("phone: download failed for '%s' (%s): %s",
-                          job.title.c_str(), job.video_id.c_str(), dl_err.c_str());
+        // Stage 1 (Progressive Fast-Start): for foreground playback, grab up to 1 MiB (~60s of 128 kbps AAC)
+        // directly from YouTube InnerTube IOS in C++ WinHTTP (~0.8-1.5s, zero yt-dlp/Deno spawn) so music
+        // starts playing almost immediately while the full file completes in the background!
+        if (djob.high_priority && !preview_ready && dl_active_ok_.load(std::memory_order_acquire)) {
+            ULONGLONG tp0 = GetTickCount64();
+            bool is_complete = false;
+            std::string prev_err;
+            if (download_youtube_preview_fast(job.video_id, preview_path, dl_active_ok_, is_complete, &prev_err)) {
+                ULONGLONG ms = GetTickCount64() - tp0;
+                std::error_code ec;
+                uint64_t fkb = std::filesystem::file_size(preview_path, ec) / 1024;
+                if (is_complete) {
+                    auto final_m4a = stem_path;
+                    final_m4a += L".m4a";
+                    if (MoveFileExW(preview_path.c_str(), final_m4a.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        downloaded_path = final_m4a;
+                        Logger::write("phone: fast-cached complete '%s' (%s, %llu KB in %llu ms)",
+                                      job.title.c_str(), job.video_id.c_str(),
+                                      static_cast<unsigned long long>(fkb),
+                                      static_cast<unsigned long long>(ms));
+                    }
+                } else {
+                    preview_ready = true;
+                    Logger::write("phone: progressive preview ready '%s' (%s, %llu KB in %llu ms)",
+                                  job.title.c_str(), job.video_id.c_str(),
+                                  static_cast<unsigned long long>(fkb),
+                                  static_cast<unsigned long long>(ms));
+                    PhoneCarNotifyCallback notify_prev;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        dl_failed_.erase(job.video_id);
+                        notify_prev = on_car_notify_;
+                        revision_.fetch_add(1, std::memory_order_release);
+                    }
+                    // Wake playback IMMEDIATELY before starting full-track completion!
+                    audio_cv_.notify_one();
+                    if (notify_prev) notify_prev();
+                }
+            } else if (dl_active_ok_.load(std::memory_order_acquire)) {
+                Logger::write("phone: fast preview skipped for '%s' (%s): %s -> using yt-dlp",
+                              job.title.c_str(), job.video_id.c_str(), prev_err.c_str());
+            }
         }
 
-        // Sidecar cover for wheel album art
+        // Stage 2: download the full track in the background (while the 60s preview is already playing!)
+        bool preempted = !dl_active_ok_.load(std::memory_order_acquire);
+        if (downloaded_path.empty() && !preempted && running_.load(std::memory_order_relaxed)) {
+            auto ytdlp = find_ytdlp_executable(configured_ytdlp_, mod_dir_);
+            if (ytdlp.empty()) {
+                dl_err = "yt-dlp missing (run installer)";
+            } else {
+                ULONGLONG t0 = GetTickCount64();
+                // If preview is already playing, run full-track completion at low priority so gameplay stays 0% affected!
+                bool fg_prio = djob.high_priority && !preview_ready;
+                if (download_youtube_audio_ytdlp(ytdlp, job.video_id, stem_path, dl_active_ok_,
+                                                 downloaded_path, &dl_err, /*high_priority=*/fg_prio)) {
+                    defragment_mp4_if_needed(downloaded_path);
+                    std::error_code sz_ec;
+                    uint64_t fkb = std::filesystem::file_size(downloaded_path, sz_ec) / 1024;
+                    Logger::write("phone: cached full '%s' (%s, %llu KB in %llu ms)",
+                                  job.title.c_str(), job.video_id.c_str(),
+                                  static_cast<unsigned long long>(fkb),
+                                  static_cast<unsigned long long>(GetTickCount64() - t0));
+                } else {
+                    preempted = !dl_active_ok_.load(std::memory_order_acquire);
+                    if (!preempted) {
+                        Logger::write("phone: download failed for '%s' (%s): %s",
+                                      job.title.c_str(), job.video_id.c_str(), dl_err.c_str());
+                    }
+                }
+            }
+        }
+
+        // Wake audio & car radio BEFORE downloading cover art / running LRU cleanup!
+        PhoneCarNotifyCallback notify;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            loading_id_.clear();
+            if (!downloaded_path.empty()) {
+                dl_failed_.erase(job.video_id);
+                notify = on_car_notify_;
+            } else if (!preempted && !preview_ready) {
+                dl_failed_[job.video_id] = dl_err.empty() ? "Download failed" : dl_err;
+            }
+            revision_.fetch_add(1, std::memory_order_release);
+        }
+        audio_cv_.notify_one();
+        if (notify) notify();
+
+        // Sidecar cover + cache maintenance run AFTER audio is already playing
         if (!downloaded_path.empty() && running_.load(std::memory_order_relaxed)) {
             auto jpg = downloaded_path;
             jpg.replace_extension(L".jpg");
@@ -986,23 +1092,12 @@ void PhoneMusic::download_loop() {
                     : ("https://i.ytimg.com/vi/" + job.video_id + "/hqdefault.jpg");
                 http::download_to_file(cov, jpg, "", running_, 8000, nullptr);
             }
+            // Best-effort remove temporary preview once full file is cached (if still open, audio_loop removes it)
+            if (std::filesystem::is_regular_file(preview_path, ec)) {
+                std::filesystem::remove(preview_path, ec);
+            }
             evict_cache_lru();
         }
-
-        PhoneCarNotifyCallback notify;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            loading_id_.clear();
-            if (downloaded_path.empty()) {
-                dl_failed_[job.video_id] = dl_err.empty() ? "Download failed" : dl_err;
-            } else {
-                dl_failed_.erase(job.video_id);
-                notify = on_car_notify_;
-            }
-            revision_.fetch_add(1, std::memory_order_release);
-        }
-        audio_cv_.notify_one();
-        if (notify) notify();
     }
 }
 
@@ -1061,11 +1156,14 @@ void PhoneMusic::audio_loop() {
 
     uint64_t local_gen = ~0ULL;
     std::string open_vid;
+    bool open_is_preview = false;
+    std::filesystem::path open_path;
     float track_gain = 1.0f;
     size_t fade_in_rem = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
         std::filesystem::path track_path;
+        bool track_is_preview = false;
         std::string cur_vid;
         uint64_t cur_gen = 0;
         double seek_sec = 0.0;
@@ -1078,7 +1176,7 @@ void PhoneMusic::audio_loop() {
                 if (!running_.load(std::memory_order_relaxed)) return true;
                 if (!playing_ || paused_ || car_handoff_ || !headphones_equipped_ || external_radio_active_ ||
                     queue_.empty() || queue_pos_ >= queue_.size()) return false;
-                return !cached_audio_path(queue_[queue_pos_].video_id).empty();
+                return !playable_audio_path(queue_[queue_pos_].video_id).empty();
             };
             can_play = check_ready();
             if (!can_play) {
@@ -1086,6 +1184,8 @@ void PhoneMusic::audio_loop() {
                 close_wave();
                 dec.close();
                 open_vid.clear();
+                open_is_preview = false;
+                open_path.clear();
                 lk.lock();
                 audio_cv_.wait(lk, check_ready);
             }
@@ -1094,7 +1194,7 @@ void PhoneMusic::audio_loop() {
                 queue_.empty() || queue_pos_ >= queue_.size()) continue;
 
             cur_vid = queue_[queue_pos_].video_id;
-            track_path = cached_audio_path(cur_vid);
+            track_path = playable_audio_path(cur_vid, &track_is_preview);
             cur_gen = play_gen_;
             seek_sec = elapsed_sec_;
             user_vol = volume_;
@@ -1102,25 +1202,29 @@ void PhoneMusic::audio_loop() {
 
         if (track_path.empty()) continue;
 
+        // Open new track (if already playing this exact track's preview, let preview finish to EOF before upgrading!)
         if (!dec.is_open() || cur_vid != open_vid || cur_gen != local_gen) {
             close_wave();
             dec.close();
             limiter.reset();
             local_gen = cur_gen;
             open_vid = cur_vid;
+            open_is_preview = track_is_preview;
+            open_path = track_path;
             if (!dec.open(track_path)) {
                 Sleep(150);
                 continue;
             }
             double dur = dec.duration_seconds();
-            if (dur > 0.5) {
+            // Never overwrite real full-song duration with the ~60s preview's shorter duration
+            if (!open_is_preview && dur > 0.5) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (play_gen_ == local_gen) duration_sec_ = dur;
             }
             if (seek_sec > 0.5 && (dur <= 0.0 || seek_sec < dur - 0.5)) {
                 dec.seek_seconds(seek_sec);
             }
-            track_gain = (normalize_lufs_ && loudness_)
+            track_gain = (!open_is_preview && normalize_lufs_ && loudness_)
                 ? loudness_->get_track_gain(track_path, false, 0.0f, target_lufs_)
                 : 1.0f;
             fade_in_rem = 576; // 12 ms smooth start
@@ -1167,6 +1271,51 @@ void PhoneMusic::audio_loop() {
         }
 
         if (reached_eof) {
+            // If we just reached EOF of the ~60s progressive preview, seamlessly continue from the full file!
+            if (open_is_preview) {
+                dec.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(open_path, rm_ec);
+                open_is_preview = false;
+                open_path.clear();
+
+                // Wait briefly if background full-track download is still wrapping up
+                std::filesystem::path full_p = cached_audio_path(open_vid);
+                for (int w = 0; full_p.empty() && w < 80 && running_.load(std::memory_order_relaxed); ++w) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (play_gen_ != local_gen || !playing_ || paused_ || car_handoff_) break;
+                        if (dl_failed_.count(open_vid) > 0) break;
+                    }
+                    Sleep(100);
+                    full_p = cached_audio_path(open_vid);
+                }
+
+                double resume_at = 0.0;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    resume_at = elapsed_sec_;
+                }
+                if (!full_p.empty() && dec.open(full_p)) {
+                    double dur = dec.duration_seconds();
+                    if (dur > 0.5) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (play_gen_ == local_gen) duration_sec_ = dur;
+                    }
+                    if (resume_at > 0.5 && (dur <= 0.0 || resume_at < dur - 0.5)) {
+                        dec.seek_seconds(resume_at);
+                    }
+                    track_gain = (normalize_lufs_ && loudness_)
+                        ? loudness_->get_track_gain(full_p, false, 0.0f, target_lufs_)
+                        : 1.0f;
+                    open_path = full_p;
+                    fade_in_rem = 384; // 8 ms seamless cross-boundary ramp
+                    Logger::write("phone: seamlessly handed off preview -> full '%s' at %.2fs",
+                                  open_vid.c_str(), resume_at);
+                    continue;
+                }
+            }
+
             // Wait briefly for remaining queued buffers to drain unless interrupted
             for (int w = 0; w < 15 && running_.load(std::memory_order_relaxed); ++w) {
                 bool all_done = true;
