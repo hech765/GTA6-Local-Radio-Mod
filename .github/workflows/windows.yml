@@ -1,0 +1,33 @@
+name: Windows build and tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64 GCC
+        run: C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc"
+      - name: Installer tests (Windows PowerShell)
+        shell: powershell
+        run: .\tests\test_installer.ps1
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          .\build.ps1 -Package 2>&1 | Tee-Object -Variable out
+          if (($out | Out-String) -notmatch '\[PASS\] Manually mapped title') { throw 'CNF 2.0 detection test did not run' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GTA6-Local-Radio-windows
+          if-no-files-found: error
+          path: |
+            build/local_radio.asi
+            build/GTA6-Local-Radio.zip
+            build/SHA256SUMS.txt
+            build/test_core.exe
+            installer/Install-Local-Radio.cmd

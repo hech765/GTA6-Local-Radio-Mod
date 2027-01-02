@@ -27,7 +27,8 @@ $RunnerMarkers = @(
     'anachronic.exe', 'anachronic-launcher.exe',
     'victory.exe', 'vesper.exe', 'yotikz.exe',
     'foxhound.exe', 'darner.exe', 'oceandrive.exe',
-    'vise.exe', 'vise-core.dll'
+    'cnf.exe',
+    'vise.exe', 'vise-core.dll', 'vise_core.dll'
 )
 $GenericAsiLoaders = @('dinput8.dll', 'winmm.dll', 'version.dll', 'xinput1_3.dll', 'dsound.dll')
 
@@ -46,6 +47,14 @@ function Test-HasRunnerExe([string]$Dir) {
         if (Test-Path -LiteralPath (Join-Path $Dir $marker) -PathType Leaf) { return $true }
     }
     return $false
+}
+
+# CNF 2.0 keeps cnf.exe in bin\ below the folder with launch.cmd; .asi mods load from bin\.
+function Resolve-RunnerDir([string]$Dir) {
+    $bin = Join-Path $Dir 'bin'
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir 'cnf.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $bin 'cnf.exe') -PathType Leaf)) { return $bin }
+    return $Dir
 }
 
 function Test-IsGenericModFolder([string]$Dir) {
@@ -75,7 +84,7 @@ function Find-RunnerFolders {
 
     $inspectDir = {
         param([string]$CandidateDir)
-        $full = (Resolve-Path -LiteralPath $CandidateDir -ErrorAction SilentlyContinue).Path
+        $full = (Resolve-Path -LiteralPath (Resolve-RunnerDir $CandidateDir) -ErrorAction SilentlyContinue).Path
         if (-not $full -or $seen.Contains($full)) { return }
         if (Test-HasRunnerExe $full) {
             $null = $seen.Add($full)
@@ -106,7 +115,7 @@ function Select-FolderGui {
     $owner = New-Object System.Windows.Forms.Form
     $owner.TopMost = $true
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Select your GTA VI runner folder (VODKA, Larp, LMB, LarpCity, VIctory, VISE, etc.)'
+    $dlg.Description = 'Select your GTA VI runner folder (VODKA, Larp, LMB, LarpCity, VIctory, CNF 2.0, VISE, etc.)'
     $dlg.ShowNewFolderButton = $false
     $res = $dlg.ShowDialog($owner)
     $owner.Dispose()
@@ -127,7 +136,7 @@ function Pick-RunnerFolder {
     }
 
     if (-not $runnerDir) {
-        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, Anachronic, VISE, etc.)...' -ForegroundColor DarkGray
+        Write-Host 'Looking for your GTA VI runner folder (VODKA, Larp, LMB, Anachronic, CNF 2.0, VISE, etc.)...' -ForegroundColor DarkGray
         $candidates = Find-RunnerFolders
 
         if ($candidates.Count -gt 0) {
@@ -167,6 +176,15 @@ function Pick-RunnerFolder {
         return $null
     }
 
+    $runnerDir = Resolve-RunnerDir $runnerDir
+    if ((Test-Path -LiteralPath (Join-Path $runnerDir 'cnf.exe') -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $runnerDir 'vise_core.dll') -PathType Leaf)) {
+        Write-Host ''
+        Write-Host 'NOTE: CNF 2.0 needs VISE 1.3.0 or newer to load this mod, and VISE was not found here:' -ForegroundColor Yellow
+        Write-Host "  $runnerDir" -ForegroundColor Yellow
+        Write-Host '  https://github.com/letilav0/VISE/releases/latest' -ForegroundColor Yellow
+    }
+
     # Warn if user picked the game data folder instead of the runner folder
     if ((Test-Path -LiteralPath (Join-Path $runnerDir 'game_scarlett_master.exe')) -and -not (Test-HasRunnerExe $runnerDir)) {
         Write-Host ''
@@ -186,8 +204,10 @@ function Resolve-TargetDir([string]$RunnerDir) {
     if (Test-Path -LiteralPath (Join-Path $RunnerDir 'mods') -PathType Container) {
         return (Join-Path $RunnerDir 'mods')
     }
-    if (Test-Path -LiteralPath (Join-Path $RunnerDir 'vise-core.dll') -PathType Leaf) {
-        return (Join-Path $RunnerDir 'plugins')
+    foreach ($marker in @('vise_core.dll', 'vise-core.dll', 'cnf.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $RunnerDir $marker) -PathType Leaf) {
+            return (Join-Path $RunnerDir 'plugins')
+        }
     }
     return (Join-Path $RunnerDir 'mods')
 }

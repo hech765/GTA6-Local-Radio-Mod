@@ -1068,6 +1068,8 @@ int SabrinaSync::sync_station_direct(const SyncStation& st,
                         ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                         : sit->second.user_agent;
                     std::string dl_headers = "User-Agent: " + ua + "\r\n";
+                    // YouTube throttles whole-file GETs to ~32 KB/s; an open byte range gets full speed.
+                    dl_headers += "Range: bytes=0-\r\n";
 
                     if (http::download_to_file(sit->second.url, dest_path, dl_headers, running_flag, 120000, &dl_err)) {
                         // Losslessly defragment DASH fMP4 (ftypdash) so Windows Media Foundation
