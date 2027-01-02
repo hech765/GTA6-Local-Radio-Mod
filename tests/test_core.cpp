@@ -9,6 +9,7 @@
 #include "../src/direct_resolver.hpp"
 #include "../src/engine_hooks.hpp"
 #include "../src/game.hpp"
+#include "../src/hook.hpp"
 #include "../src/http_client.hpp"
 #include "../src/icon_loader.hpp"
 #include "../src/json_min.hpp"
@@ -2568,6 +2569,90 @@ int maybe_run_mock_ytdlp(int argc, char** argv) {
 
 } // namespace
 
+// CNF 2.0 maps the title itself, so it is not in the module list: find it at its preferred base.
+void test_find_manually_mapped_title() {
+    using namespace lr::game;
+    constexpr uintptr_t kBase = 0x140000000ULL;
+    constexpr size_t kSize = 184995840;
+    assert(lr::hook::find_game_image() == 0);
+    void* mem = VirtualAlloc(reinterpret_cast<void*>(kBase), kSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!mem) {
+        std::printf("[SKIP] Manually mapped title (0x140000000 is in use by this test process)\n");
+        return;
+    }
+    assert(lr::hook::find_game_image() == 0); // blank memory
+
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x80;
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.TimeDateStamp = 0x6AF783D4;
+    nt.OptionalHeader.SizeOfImage = static_cast<DWORD>(kSize);
+    std::memcpy(mem, &dos, sizeof(dos));
+    std::memcpy(static_cast<char*>(mem) + 0x80, &nt, sizeof(nt));
+    assert(lr::hook::find_game_image() == 0); // right header, no code yet
+
+    auto put = [&](uintptr_t rva, const uint8_t* bytes, size_t n) {
+        std::memcpy(reinterpret_cast<void*>(kBase + rva), bytes, n);
+    };
+    put(FN_CREATE_STREAM, PRO_CREATE_STREAM, sizeof(PRO_CREATE_STREAM));
+    put(FN_TEXT_RESOLVE, PRO_TEXT_RESOLVE, sizeof(PRO_TEXT_RESOLVE));
+    put(FN_TITLE_KEY, PRO_KEY, sizeof(PRO_KEY));
+    put(FN_ARTIST_KEY, PRO_KEY, sizeof(PRO_KEY));
+    put(FN_TITLE_STREAM_KEY, PRO_STREAM_KEY, sizeof(PRO_STREAM_KEY));
+    put(FN_ARTIST_STREAM_KEY, PRO_STREAM_KEY, sizeof(PRO_STREAM_KEY));
+    put(FN_ASSET_LOOKUP, PRO_LOOKUP, sizeof(PRO_LOOKUP));
+    put(FN_ASSET_LOADED, PRO_LOADED, sizeof(PRO_LOADED));
+    size_t size = 0;
+    assert(lr::hook::find_game_image(&size) == kBase);
+    assert(size == kSize);
+
+    nt.FileHeader.TimeDateStamp ^= 1; // another build
+    std::memcpy(static_cast<char*>(mem) + 0x80, &nt, sizeof(nt));
+    assert(lr::hook::find_game_image() == 0);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    std::printf("[PASS] Manually mapped title (CNF 2.0) detection\n");
+}
+
+// 44.1 kHz AAC must come out at 48 kHz stereo with its pitch and length intact (Windows and Wine/Proton).
+void test_m4a_pitch_and_length() {
+    const char* env = std::getenv("LR_TEST_DATA");
+    std::filesystem::path dir = env ? std::filesystem::path(env)
+                                    : std::filesystem::path(__FILE__).parent_path() / "data";
+    for (const char* name : { "tone440_44100_stereo.m4a", "tone440_44100_mono.m4a" }) {
+        auto tmp = std::filesystem::temp_directory_path() / name; // open() may rewrite fragmented files
+        std::filesystem::copy_file(dir / name, tmp, std::filesystem::copy_options::overwrite_existing);
+        lr::AudioDecoder dec;
+        bool opened = dec.open(tmp);
+        assert(opened);
+        std::vector<float> buf(960 * 2);
+        size_t frames = 0, crossings = 0, n = 0;
+        float last = 0.0f, channel_diff = 0.0f;
+        while ((n = dec.read_frames(buf.data(), 960)) > 0) {
+            for (size_t i = 0; i < n; ++i) {
+                float l = buf[i * 2];
+                // Only the steady middle 2 s: AAC padding at both ends holds near-silent noise.
+                size_t at = frames + i;
+                if (at >= 24000 && at < 120000 && last < 0.0f && l >= 0.0f) ++crossings;
+                last = l;
+                channel_diff = std::max(channel_diff, std::fabs(l - buf[i * 2 + 1]));
+            }
+            frames += n;
+        }
+        dec.close();
+        double sec = static_cast<double>(frames) / 48000.0;
+        double hz = static_cast<double>(crossings) / 2.0;
+        std::printf("       %s: %.3f s, %.1f Hz\n", name, sec, hz);
+        assert(std::fabs(sec - 3.0) < 0.1);
+        assert(std::fabs(hz - 440.0) < 1.5);
+        assert(channel_diff < 0.01f);
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+    }
+    std::printf("[PASS] M4A/AAC 44.1k stereo & mono -> 48k stereo keeps pitch and length\n");
+}
+
 int main(int argc, char** argv) {
     int mock_rc = maybe_run_mock_ytdlp(argc, argv);
     if (mock_rc >= 0) return mock_rc;
@@ -2590,6 +2675,8 @@ int main(int argc, char** argv) {
     test_wheel_ordering();
     test_defragment_fmp4();
     test_sync_wheel_error_status();
+    test_find_manually_mapped_title();
+    test_m4a_pitch_and_length();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }
