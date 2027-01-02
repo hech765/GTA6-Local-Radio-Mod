@@ -88,6 +88,21 @@ uintptr_t alloc_near_page(uintptr_t image) {
         if (mbi.RegionSize == 0) break;
         a = base + mbi.RegionSize;
     }
+    // Nothing free above (CNF keeps the title's heap there): look below, still in rel32 range.
+    const uintptr_t floor = image > 0x70000000ULL ? image - 0x70000000ULL : 0x10000;
+    for (a = floor; a < image;) {
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)) || mbi.RegionSize == 0) return 0;
+        uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        uintptr_t end = base + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            uintptr_t want = (std::max(base, floor) + 0xFFFF) & ~uintptr_t(0xFFFF);
+            if (want + 0x10000 <= std::min(end, image)) {
+                void* p = VirtualAlloc(reinterpret_cast<LPVOID>(want), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (p) return reinterpret_cast<uintptr_t>(p);
+            }
+        }
+        a = end;
+    }
     return 0;
 }
 
@@ -319,7 +334,43 @@ uintptr_t find_game_image(size_t* out_size, std::string* out_name) {
         FreeLibrary(held);
         if (found) return found;
     }
-    return 0;
+
+    // Fallback (CNF 2.0): the runner maps the title itself, so it is not in the module list.
+    // Accept the title's preferred base only if it is memory holding the
+    // 1.0.2.1 PE header, every section the mod uses is committed, and the prologues match.
+    constexpr uintptr_t kBase = 0x140000000ULL;
+    constexpr uint32_t kImageSize = 184995840;     // SizeOfImage of 1.0.2.1
+    constexpr uint32_t kTimestamp = 0x6AF783D4;    // COFF TimeDateStamp of 1.0.2.1
+    if (!game::mem_readable(kBase, 0x1000)) return 0;
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, reinterpret_cast<const void*>(kBase), sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+        static_cast<size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > 0x1000) return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, reinterpret_cast<const void*>(kBase + dos.e_lfanew), sizeof(nt));
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.TimeDateStamp != kTimestamp ||
+        nt.OptionalHeader.SizeOfImage != kImageSize) return 0;
+
+    const uintptr_t needed_data[] = {
+        game::GLOBAL_RADIO_RVA, game::RADIO_VTABLE_RVA, game::VT_WAVE_PLAYER, game::VT_TEXT_OBJ,
+        game::G_MIXER_OUT, game::G_AUDIO_ENGINE, game::G_TLS_INDEX, game::G_TEX_SLOTS,
+        game::G_TEX_SLOT_N, game::G_TEX_SLOT_USED, game::G_TEX_DESCS, game::G_HUD_MANAGER,
+    };
+    for (uintptr_t rva : needed_data) {
+        if (!game::mem_readable(kBase + rva, 8)) return 0;
+    }
+    size_t hits = 0;
+    for (const auto& s : sites) {
+        if (is_executable(kBase + s.rva) && game::mem_readable(kBase + s.rva, s.len) &&
+            std::memcmp(reinterpret_cast<const void*>(kBase + s.rva), s.bytes, s.len) == 0) {
+            ++hits;
+        }
+    }
+    if (hits < 6) return 0;
+    if (out_size) *out_size = kImageSize;
+    if (out_name) *out_name = "manually mapped title (CNF)";
+    Logger::write("boot: title is not a loaded module; matched it in memory (%zu of 8 signatures)", hits);
+    return kBase;
 }
 
 } // namespace lr::hook

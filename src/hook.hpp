@@ -45,7 +45,8 @@ bool install_replace(uintptr_t& code_cursor,
 // Restore all recorded patches in reverse order.
 size_t undo_patches(std::vector<PatchRecord>& patches);
 
-// Find GTA VI 1.0.2.1 image base by code signature across loaded modules.
+// Find GTA VI 1.0.2.1 image base by code signature: loaded modules first, then the title's
+// preferred base for runners that map it themselves (CNF 2.0).
 uintptr_t find_game_image(size_t* out_size = nullptr, std::string* out_name = nullptr);
 
 } // namespace lr::hook
