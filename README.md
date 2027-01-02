@@ -1,6 +1,6 @@
 # GTA6 Local Radio Mod
 
-A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **VODKA**, **Larp**, **Larp More Better (LMB)**, **Anachronic**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
+A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **VODKA**, **Larp**, **Larp More Better (LMB)**, **Anachronic**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, **CNF 2.0**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
 
 ![In-game GTA VI radio wheel showing custom station, live album cover art, track title/artist, and volume bar](assets/screenshot.jpg)
 
@@ -24,6 +24,7 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 - **Anachronic** (`mods/`)
 - **LarpCity** (`mods/`)
 - **VIctory / Vesper / YOTIKZ / Foxhound / Darner / OceanDrive** (`mods/`)
+- **CNF 2.0** (`bin\plugins\`, needs [VISE](https://github.com/letilav0/VISE) 1.3.0 or newer)
 - **VISE** (`plugins/`)
 
 `Install-Local-Radio.cmd` automatically detects all of these runner folders (plus generic ASI-loader `mods/` folders) and picks `mods/` or `plugins/` accordingly.
@@ -32,7 +33,7 @@ Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. R
 
 ### Installer
 1. Close the game.
-2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `anachronic.exe`, `lmb.toml`, etc. is).
+2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `anachronic.exe`, `cnf.exe`, `lmb.toml`, etc. is).
 3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs the fast one-folder `yt-dlp`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal / Qobuz / Plex links immediately.
    - Use **`[2] Add New Radio Station`** anytime to create extra stations in one click.
    - Use **`[5] Pre-Sync links.txt now`** to download tracks and pre-warm loudness data before launching GTA VI.
@@ -54,6 +55,15 @@ stations/
 5. Launch the game and open the radio wheel.
 
 If your music is already somewhere else on disk, run the game once so `local_radio.ini` gets created next to `local_radio.asi`, then change `stations_dir` to that folder path.
+
+### CNF 2.0
+1. Install [VISE](https://github.com/letilav0/VISE/releases/latest) 1.3.0 or newer into CNF's `bin` folder (the one with `cnf.exe`). CNF doesn't load `.asi` mods by itself.
+2. **Windows:** run `Install-Local-Radio.cmd` and choose your CNF folder. The mod goes into `bin\plugins\`.
+3. **Linux:** put `local_radio.asi` in `bin/plugins/` and your music in `bin/plugins/stations/<StationName>/`. Proton must load VISE's `xinput1_4.dll`, so add this line to `proton.sh`, just above `cd "$here/bin"`:
+   ```bash
+   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}xinput1_4=n,b"
+   ```
+   For streaming links, extract the official [`yt-dlp_win.zip`](https://github.com/yt-dlp/yt-dlp/releases/latest) into `bin/plugins/tools/yt-dlp/`.
 
 ### Manual
 Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` folder (or `plugins/` if you use VISE). Create a `stations/` folder next to it and add your station subfolders.
