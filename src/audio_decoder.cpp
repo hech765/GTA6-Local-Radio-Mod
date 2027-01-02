@@ -237,6 +237,11 @@ struct AudioDecoder::Impl {
     std::vector<float> mf_pending;
     size_t mf_offset = 0;
     bool mf_eof = false;
+    // Converts the stream's own rate/channels to 48 kHz stereo. Wine/Proton's source reader accepts
+    // a 48 kHz output type but does not resample or upmix, which plays 44.1 kHz files 9% fast.
+    ma_data_converter mf_conv{};
+    bool mf_conv_init = false;
+    uint32_t mf_channels = 2;
 
     double duration_sec = 0.0;
 
@@ -249,6 +254,11 @@ struct AudioDecoder::Impl {
             mf_reader->Release();
             mf_reader = nullptr;
         }
+        if (mf_conv_init) {
+            ma_data_converter_uninit(&mf_conv, nullptr);
+            mf_conv_init = false;
+        }
+        mf_channels = 2;
         mf_pending.clear();
         mf_offset = 0;
         mf_eof = false;
@@ -287,6 +297,16 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
     IMFSourceReader* reader = nullptr;
     if (FAILED(mf.create_reader(path.c_str(), nullptr, &reader)) || !reader) return false;
 
+    UINT32 src_rate = 0, src_channels = 0;
+    IMFMediaType* native_type = nullptr;
+    if (SUCCEEDED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, &native_type)) && native_type) {
+        native_type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &src_rate);
+        native_type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &src_channels);
+        native_type->Release();
+    }
+    if (src_rate < 8000 || src_rate > 384000) src_rate = kSampleRate;
+    if (src_channels < 1 || src_channels > 8) src_channels = 2;
+
     IMFMediaType* out_type = nullptr;
     if (FAILED(mf.create_media_type(&out_type)) || !out_type) {
         reader->Release();
@@ -295,11 +315,11 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
 
     out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     out_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-    out_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-    out_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kSampleRate);
+    out_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, src_channels);
+    out_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, src_rate);
     out_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-    out_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
-    out_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kSampleRate * 8);
+    out_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, src_channels * 4);
+    out_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, src_rate * src_channels * 4);
 
     HRESULT hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, out_type);
     out_type->Release();
@@ -307,6 +327,18 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
         reader->Release();
         return false;
     }
+
+    if (src_rate != kSampleRate || src_channels != 2) {
+        ma_data_converter_config cc = ma_data_converter_config_init(
+            ma_format_f32, ma_format_f32, src_channels, 2, src_rate, kSampleRate);
+        cc.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
+        if (ma_data_converter_init(&cc, nullptr, &impl_->mf_conv) != MA_SUCCESS) {
+            reader->Release();
+            return false;
+        }
+        impl_->mf_conv_init = true;
+    }
+    impl_->mf_channels = src_channels;
 
     // Query duration (in 100-ns units)
     PROPVARIANT var;
@@ -347,6 +379,7 @@ bool AudioDecoder::seek_seconds(double sec) {
         var.hVal.QuadPart = static_cast<LONGLONG>(sec * 1e7);
         HRESULT hr = impl_->mf_reader->SetCurrentPosition(GUID_NULL, var);
         PropVariantClear(&var);
+        if (impl_->mf_conv_init) ma_data_converter_reset(&impl_->mf_conv);
         impl_->mf_pending.clear();
         impl_->mf_offset = 0;
         impl_->mf_eof = false;
@@ -402,9 +435,26 @@ size_t AudioDecoder::read_frames(float* out_stereo, size_t max_frames) {
                 BYTE* ptr = nullptr;
                 DWORD bytes = 0;
                 if (SUCCEEDED(buf->Lock(&ptr, nullptr, &bytes)) && ptr && bytes >= 8) {
-                    size_t floats = bytes / sizeof(float);
-                    impl_->mf_pending.resize(floats);
-                    std::memcpy(impl_->mf_pending.data(), ptr, floats * sizeof(float));
+                    if (impl_->mf_conv_init) {
+                        ma_uint64 in_total = bytes / (sizeof(float) * impl_->mf_channels);
+                        ma_uint64 cap = in_total * kSampleRate / impl_->mf_conv.sampleRateIn + 64;
+                        impl_->mf_pending.resize(static_cast<size_t>(cap * 2));
+                        ma_uint64 in_done = 0, out_done = 0;
+                        while (in_done < in_total && out_done < cap) {
+                            ma_uint64 in_n = in_total - in_done, out_n = cap - out_done;
+                            if (ma_data_converter_process_pcm_frames(&impl_->mf_conv,
+                                    reinterpret_cast<const float*>(ptr) + in_done * impl_->mf_channels, &in_n,
+                                    impl_->mf_pending.data() + out_done * 2, &out_n) != MA_SUCCESS ||
+                                (in_n == 0 && out_n == 0)) break;
+                            in_done += in_n;
+                            out_done += out_n;
+                        }
+                        impl_->mf_pending.resize(static_cast<size_t>(out_done * 2));
+                    } else {
+                        size_t floats = bytes / sizeof(float);
+                        impl_->mf_pending.resize(floats);
+                        std::memcpy(impl_->mf_pending.data(), ptr, floats * sizeof(float));
+                    }
                     impl_->mf_offset = 0;
                     buf->Unlock();
                 }
@@ -481,7 +531,7 @@ float LoudnessCache::get_track_gain(const std::filesystem::path& path,
     std::error_code ec;
     auto sz = std::filesystem::file_size(path, ec);
     auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
-    std::string key = wide_to_utf8(path.wstring()) + "|" + std::to_string(sz) + "|" + std::to_string(mt);
+    std::string key = wide_to_utf8(path.wstring()) + "|" + std::to_string(sz) + "|" + std::to_string(static_cast<long long>(mt));
 
     float measured_lufs = 0.0f;
     bool cache_hit = false;
